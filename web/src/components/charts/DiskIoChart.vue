@@ -315,7 +315,7 @@ onUnmounted(teardown);
   height: 100%;
   min-height: 180px;
 }
-.dio-chart-wrapper svg {
+.dio-chart-wrapper > svg {
   height: 100%;
   width: 100%;
   display: block;

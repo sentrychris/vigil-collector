@@ -317,7 +317,7 @@ onUnmounted(teardown);
   height: 100%;
   min-height: 180px;
 }
-.net-chart-wrapper svg {
+.net-chart-wrapper > svg {
   height: 100%;
   width: 100%;
   display: block;

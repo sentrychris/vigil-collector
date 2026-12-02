@@ -171,9 +171,15 @@ test("shows the cards and the live charts", async ({ page }) => {
   // The uptime comes from the feed while it is live.
   await expect(page.locator(".metric-row", { hasText: "UPTIME" })).toContainText("1 day, 6 hrs");
   await expect(page.locator(".service-name")).toHaveText(["nginx"]);
-  // The readouts' arrows are drawn as icons.
+  // The readouts' arrows are drawn as icons, at the size of the text
+  // beside them rather than stretched over the chart.
   await expect(page.locator(".net-readout svg")).toHaveCount(2);
   await expect(page.locator(".dio-readout svg")).toHaveCount(2);
+  for (const arrow of await page.locator(".net-readout svg, .dio-readout svg").all()) {
+    const box = await arrow.boundingBox();
+    expect(box?.height ?? 0).toBeGreaterThan(0);
+    expect(box?.height ?? 0).toBeLessThan(24);
+  }
   await expect(page.locator(".gauge-svg")).toHaveCount(3);
 
   expect(calls.worker).toBe(1);
