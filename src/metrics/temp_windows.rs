@@ -37,7 +37,8 @@ const MAX_SHARED_MEMORY: usize = 16 * 1024 * 1024;
 enum Source {
     HwInfo,
     Afterburner,
-    HardwareMonitor,
+    LibreHardwareMonitor,
+    OpenHardwareMonitor,
     ThermalZone,
 }
 
@@ -46,7 +47,8 @@ impl Source {
         match self {
             Source::HwInfo => "HWiNFO",
             Source::Afterburner => "MSI Afterburner",
-            Source::HardwareMonitor => "LibreHardwareMonitor",
+            Source::LibreHardwareMonitor => "LibreHardwareMonitor",
+            Source::OpenHardwareMonitor => "OpenHardwareMonitor",
             Source::ThermalZone => "the ACPI thermal zone",
         }
     }
@@ -107,7 +109,7 @@ fn poll(latest: Weak<AtomicU64>) {
                     .and_then(|b| afterburner::cpu_temp(&b))
                     .map(|c| (Source::Afterburner, c))
             })
-            .or_else(|| wmi.cpu_temp().map(|c| (Source::HardwareMonitor, c)))
+            .or_else(|| wmi.cpu_temp())
             .or(zone.map(|c| (Source::ThermalZone, c)));
 
         let source = reading.map(|(s, _)| s);
@@ -117,7 +119,7 @@ fn poll(latest: Weak<AtomicU64>) {
                 None => tracing::info!(
                     "CPU temperature: no sensor available, reporting 0. Windows needs a \
                      monitoring app for this; run HWiNFO (with shared memory enabled), \
-                     MSI Afterburner or LibreHardwareMonitor"
+                     MSI Afterburner, LibreHardwareMonitor or OpenHardwareMonitor"
                 ),
             }
             current = Some(source);
@@ -177,16 +179,21 @@ struct WmiSensor {
 /// A connection to whichever hardware monitor's WMI namespace exists.
 #[derive(Default)]
 struct Wmi {
-    conn: Option<wmi::WMIConnection>,
+    /// The connection, and which app's namespace it is.
+    conn: Option<(wmi::WMIConnection, Source)>,
     last_attempt: Option<Instant>,
 }
 
 impl Wmi {
-    const NAMESPACES: [&str; 2] = ["ROOT\\LibreHardwareMonitor", "ROOT\\OpenHardwareMonitor"];
+    const NAMESPACES: [(&str, Source); 2] = [
+        ("ROOT\\LibreHardwareMonitor", Source::LibreHardwareMonitor),
+        ("ROOT\\OpenHardwareMonitor", Source::OpenHardwareMonitor),
+    ];
     const QUERY: &str =
         "SELECT Identifier, Name, Value FROM Sensor WHERE SensorType = 'Temperature'";
 
-    fn cpu_temp(&mut self) -> Option<f64> {
+    /// The CPU temperature, and which app it came from.
+    fn cpu_temp(&mut self) -> Option<(Source, f64)> {
         if self.conn.is_none() {
             if self
                 .last_attempt
@@ -195,11 +202,15 @@ impl Wmi {
                 return None;
             }
             self.last_attempt = Some(Instant::now());
-            self.conn = Self::NAMESPACES
-                .iter()
-                .find_map(|ns| wmi::WMIConnection::with_namespace_path(ns).ok());
+            self.conn = Self::NAMESPACES.iter().find_map(|&(ns, source)| {
+                wmi::WMIConnection::with_namespace_path(ns)
+                    .ok()
+                    .map(|conn| (conn, source))
+            });
         }
-        let rows: Vec<WmiSensor> = match self.conn.as_ref()?.raw_query(Self::QUERY) {
+        let (conn, source) = self.conn.as_ref()?;
+        let source = *source;
+        let rows: Vec<WmiSensor> = match conn.raw_query(Self::QUERY) {
             Ok(rows) => rows,
             Err(e) => {
                 // The app exited (the namespace goes with it) or WMI hiccuped.
@@ -216,7 +227,7 @@ impl Wmi {
                 value: r.value,
             })
             .collect();
-        lhm::cpu_temp(&sensors)
+        lhm::cpu_temp(&sensors).map(|c| (source, c))
     }
 }
 
@@ -243,4 +254,17 @@ fn sample_zones((pdh, to_kelvin): &mut (Pdh, f64)) -> Option<Vec<(String, f64)>>
         *value *= *to_kelvin;
     }
     Some(samples)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Wmi;
+
+    /// The log names the app whose namespace answered.
+    #[test]
+    fn each_hardware_monitor_is_named_as_itself() {
+        for (namespace, source) in Wmi::NAMESPACES {
+            assert_eq!(namespace.strip_prefix("ROOT\\"), Some(source.describe()));
+        }
+    }
 }

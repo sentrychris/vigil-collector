@@ -26,10 +26,13 @@ const loader = useLoadingStore();
 </template>
 
 <style scoped>
+/* Beneath the navbar (z-index 1030; 1060 in the full dashboard's window),
+   so its switches still work while the overlay waits: live or static can
+   be changed even when the first try failed. */
 #loading {
   position: fixed;
   inset: 0;
-  z-index: 1050;
+  z-index: 1020;
   background: #eeeeee;
 }
 body[data-theme="dark"] #loading {

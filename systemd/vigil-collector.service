@@ -8,6 +8,8 @@ Type=simple
 User=<user>
 Group=<group>
 ExecStart=/usr/local/bin/vigil-collector --port=4700 --address=0.0.0.0
+# Vigil exits with an error when it can't start listening, or when its
+# server stops by itself, so systemd starts it again.
 Restart=on-failure
 RestartSec=3
 StandardOutput=journal

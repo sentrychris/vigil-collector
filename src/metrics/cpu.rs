@@ -38,6 +38,9 @@ impl Sensors {
     }
 }
 
+/// What a CPU sensor's label contains (any of them, ignoring case). Not a
+/// ranking: the first sensor in sysinfo's order whose label matches any
+/// of them is the one read.
 #[cfg(unix)]
 const CPU_TEMP_LABEL_PRIORITY: &[&str] = &["package", "tctl", "tdie", "cpu"];
 #[cfg(target_os = "linux")]
@@ -72,9 +75,10 @@ fn read_cpu_temp(_sensors: &Sensors) -> f64 {
 
 #[cfg(unix)]
 fn read_via_components(components: &Sensors) -> Option<f64> {
-    // Prefer a labelled CPU package sensor; fall back to the first numeric
-    // temperature anything in the list exposes. Mirrors the Python sensor
-    // priority list — the matching is case-insensitive and substring-based.
+    // Prefer the first sensor whose label names the CPU (see
+    // ``CPU_TEMP_LABEL_PRIORITY``: case-insensitive substrings, taken in
+    // sysinfo's order rather than by rank); fall back to the first numeric
+    // temperature anything in the list exposes.
     let mut labelled: Option<f64> = None;
     let mut any_numeric: Option<f64> = None;
 

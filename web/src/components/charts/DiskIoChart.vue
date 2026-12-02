@@ -287,7 +287,7 @@ onUnmounted(teardown);
         class="dio-readout-row"
         :style="{ color: READ_TONE.primary, textShadow: `0 0 14px ${READ_TONE.glow}` }"
       >
-        <i class="fa-solid fa-arrow-down" aria-hidden="true"></i>
+        <font-awesome-icon icon="fa-solid fa-arrow-down" class="arrow" aria-hidden="true" />
         <span class="label">READ</span>
         <span class="value">{{ fmtRead.value }}</span>
         <span class="unit">{{ fmtRead.unit }}</span>
@@ -297,7 +297,7 @@ onUnmounted(teardown);
         class="dio-readout-row"
         :style="{ color: WRITE_TONE.primary, textShadow: `0 0 14px ${WRITE_TONE.glow}` }"
       >
-        <i class="fa-solid fa-arrow-up" aria-hidden="true"></i>
+        <font-awesome-icon icon="fa-solid fa-arrow-up" class="arrow" aria-hidden="true" />
         <span class="label">WRITE</span>
         <span class="value">{{ fmtWrite.value }}</span>
         <span class="unit">{{ fmtWrite.unit }}</span>
@@ -343,7 +343,7 @@ onUnmounted(teardown);
   gap: 0.45rem;
   font-size: 1.1rem;
 }
-.dio-readout-row i {
+.dio-readout-row .arrow {
   font-size: 0.75rem;
   align-self: center;
 }

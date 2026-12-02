@@ -8,6 +8,7 @@ use sysinfo::{
 };
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 
 use crate::metrics;
 use crate::metrics::cpu::Sensors;
@@ -19,15 +20,21 @@ use crate::snapshot::{Process, ProcessCpu, Snapshot};
 // host shows ``processes_refresh`` is ~63% of a tick (~7 ms walking
 // /proc/*/{stat,status,statm}) and ``disks.refresh()`` is ~13% (per-mount
 // statvfs we then redo ourselves for psutil parity). Top-N-by-memory
-// rankings are stable second-to-second, and mounts change rarely, so
-// rate-limiting these is essentially free of UX impact while cutting
+// rankings are stable from one tick to the next, and mounts change rarely,
+// so rate-limiting these is essentially free of UX impact while cutting
 // idle CPU by ~70%.
 //
-// PROCESS_SCAN_EVERY = 5  → top-N refreshed every 5 sampler ticks.
-// DISK_LIST_REFRESH_EVERY = 60 → re-scan mount table once a minute.
+// Both count ticks, and a tick is ``ws_push_interval`` (1 s by default):
+// PROCESS_SCAN_EVERY = 5  → top-N refreshed every 5 ticks (5 s at 1 s).
+// DISK_LIST_REFRESH_EVERY = 60 → mount table re-scanned every 60 ticks
+// (once a minute at 1 s).
 const PROCESS_SCAN_EVERY: u64 = 5;
 const DISK_LIST_REFRESH_EVERY: u64 = 60;
 
+/// Everything a tick reads from and carries over to the next. It is built
+/// when the sampler starts and kept for as long as the loop runs: a new
+/// tick rate keeps it too. Only a failed tick, which loses it, has a new
+/// one built.
 struct SamplerState {
     sys: System,
     disks: Disks,
@@ -36,8 +43,8 @@ struct SamplerState {
     gpu: metrics::gpu::Reader,
     users: Users,
     cores: u32,
-    /// The processor's model and the memory fitted: read once, as
-    /// neither changes while the machine runs.
+    /// The processor's model and the memory fitted: read when the state
+    /// is built, as neither changes while the machine runs.
     cpu_name: String,
     modules: metrics::smbios::Modules,
     disk_io_prev: Option<DiskIoPrev>,
@@ -59,8 +66,9 @@ impl SamplerState {
                 .with_memory(MemoryRefreshKind::everything())
                 .with_processes(metrics::process::refresh_kind()),
         )?;
-        // Disks and networks are listed (not refreshed) here; the first
-        // ``refresh`` below does the real read.
+        // Disks and networks start as empty lists: the first ``refresh``
+        // below lists them and reads them (the disks by its tick-0
+        // re-scan).
         let disks = Disks::new()?;
         let networks = Networks::new()?;
         let users = Users::new()?;
@@ -89,9 +97,10 @@ impl SamplerState {
     }
 
     fn refresh(&mut self) -> Snapshot {
-        // Cheap, every-tick: CPU usage and memory are cumulative-counter
-        // deltas — they need a 1 s sampling window to read meaningfully.
-        // Networks the same (rx/tx bytes/sec). disk_io is also a delta.
+        // Cheap, every tick. CPU usage is the change in cumulative
+        // counters between two refreshes, so it covers the tick just gone
+        // (``ws_push_interval``); memory is a point reading. The network
+        // rates (rx/tx bytes/sec) and disk_io are counter deltas too.
         //
         // ``refresh_cpu_usage`` reads only ``/proc/stat`` (~50 µs); the
         // full ``refresh_cpu_all`` would also touch per-CPU frequency
@@ -107,11 +116,11 @@ impl SamplerState {
 
         // Slow, every-Nth-tick: process scan dominates the per-tick CPU
         // budget. Top-N by memory is stable across short windows, so
-        // running this every PROCESS_SCAN_EVERY ticks (default 5 s) gives
-        // a ~5x reduction in average tick cost without visible UX impact.
-        // CPU frequency is rolled into the same cadence — it's a display
-        // value that doesn't need 1 Hz freshness and reading it
-        // per-core-per-tick was ~2 ms by itself.
+        // running this every PROCESS_SCAN_EVERY ticks (5 s at the default
+        // 1 s tick) gives a ~5x reduction in average tick cost without
+        // visible UX impact. CPU frequency is rolled into the same cadence
+        // — it's a display value that doesn't need refreshing every tick,
+        // and reading it per-core-per-tick was ~2 ms by itself.
         if self.tick.is_multiple_of(PROCESS_SCAN_EVERY) {
             self.sys.refresh_cpu_frequency();
             self.users.refresh();
@@ -222,8 +231,72 @@ fn tick_interval(secs: f64) -> Duration {
     Duration::from_secs_f64(secs.clamp(0.1, 86_400.0))
 }
 
+/// When the tick loop next takes a reading. Like a plain
+/// ``tokio::time::interval`` it keeps a steady cadence (the tick's own
+/// refresh time doesn't add to the period), and a stalled tick (machine
+/// suspended, heavy load) resumes the cadence rather than firing a burst
+/// to catch up. A new period from ``Sampler::set_interval`` applies from
+/// the next tick (see ``next_tick``).
+struct Clock {
+    period: watch::Receiver<Duration>,
+    ticker: Interval,
+    /// When the last tick came (at first, when the clock started).
+    last: Instant,
+}
+
+impl Clock {
+    fn new(mut period: watch::Receiver<Duration>) -> Self {
+        let every = *period.borrow_and_update();
+        let now = Instant::now();
+        Self {
+            period,
+            ticker: ticker(now + every, every),
+            last: now,
+        }
+    }
+
+    /// Waits for the next tick, taking on a new period on the way.
+    /// ``false`` once the ``Sampler`` is gone.
+    async fn tick(&mut self) -> bool {
+        loop {
+            tokio::select! {
+                biased;
+                changed = self.period.changed() => {
+                    if changed.is_err() {
+                        return false;
+                    }
+                    let every = *self.period.borrow_and_update();
+                    self.ticker = ticker(next_tick(self.last, every, Instant::now()), every);
+                }
+                _ = self.ticker.tick() => {
+                    self.last = Instant::now();
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// When the first tick at a new period ``every`` comes: one period after
+/// the ``last`` tick, or at once if that time has already passed. Never a
+/// long wait for the old period to run out, and never a burst of the
+/// ticks a shorter period would have had.
+fn next_tick(last: Instant, every: Duration, now: Instant) -> Instant {
+    (last + every).max(now)
+}
+
+/// A tick every ``every``, the first at ``first``. ``Delay`` is what
+/// keeps a stalled tick from turning into a burst.
+fn ticker(first: Instant, every: Duration) -> Interval {
+    let mut ticker = tokio::time::interval_at(first, every);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticker
+}
+
 pub struct Sampler {
-    interval: Duration,
+    /// The tick period. The running loop watches it, so a change applies
+    /// to the loop as it is.
+    period: watch::Sender<Duration>,
     json: Arc<CachedJson>,
     /// The newest readings as they were taken, for the compact window,
     /// which shows them without a trip through JSON. Also how it hears
@@ -235,9 +308,8 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new(interval_secs: f64) -> Self {
-        let interval = tick_interval(interval_secs);
         Self {
-            interval,
+            period: watch::Sender::new(tick_interval(interval_secs)),
             json: Arc::new(CachedJson::new()),
             readings: watch::Sender::new(Arc::new(Snapshot::default())),
             stop: Arc::new(Notify::new()),
@@ -246,7 +318,7 @@ impl Sampler {
     }
 
     pub fn interval(&self) -> Duration {
-        self.interval
+        *self.period.borrow()
     }
 
     pub fn json(&self) -> Arc<CachedJson> {
@@ -266,59 +338,58 @@ impl Sampler {
             return Ok(());
         }
 
-        let interval = self.interval;
+        let period = self.period.subscribe();
         let json = self.json.clone();
         let readings = self.readings.clone();
         let stop = self.stop.clone();
 
-        // Seed once synchronously so the first connecting client doesn't
-        // see zeros for up to ``interval`` seconds.
+        // Seed once synchronously, so the first client to connect gets a
+        // full payload rather than the placeholder ``{}``. Its rates
+        // (``network``, ``disk_io``, ``disks[].io``) are still zero: a rate
+        // needs an earlier reading, which the first tick has.
         let mut state = Box::new(SamplerState::new()?);
         let first = state.refresh();
         json.publish(&first);
         readings.send_replace(Arc::new(first));
 
         let handle = tokio::spawn(async move {
-            // ``interval`` rather than ``sleep`` keeps a steady cadence:
-            // the tick's own refresh time no longer adds to the period.
-            // ``Delay`` means a stalled tick (machine suspended, heavy load)
-            // resumes the cadence instead of firing a burst to catch up.
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            ticker.tick().await; // the first tick completes immediately
-
+            let mut clock = Clock::new(period);
             let mut state = Some(state);
             loop {
                 tokio::select! {
                     _ = stop.notified() => break,
-                    _ = ticker.tick() => {}
-                }
-                let owned = match state.take() {
-                    Some(s) => s,
-                    // The previous rebuild failed; try again this tick.
-                    None => match SamplerState::new() {
-                        Ok(s) => Box::new(s),
-                        Err(e) => {
-                            tracing::warn!("sampler state rebuild failed: {e}");
-                            continue;
+                    ticked = clock.tick() => {
+                        if !ticked {
+                            break;
                         }
-                    },
-                };
+                    }
+                }
+                let kept = state.take();
                 // Heavy refresh runs on the blocking pool — sysinfo touches
                 // /proc (or the Win32 process/perf APIs) and we don't want
-                // the runtime thread stalled for 5-10ms each tick.
-                let join = tokio::task::spawn_blocking(move || {
-                    let mut s = owned;
-                    let snap = s.refresh();
-                    (snap, s)
-                })
+                // the runtime thread stalled for 5-10ms each tick. So does
+                // building a new state when there is none (the last tick
+                // failed): a full process scan, the firmware table and new
+                // reader threads.
+                let join = tokio::task::spawn_blocking(
+                    move || -> anyhow::Result<(Snapshot, Box<SamplerState>)> {
+                        let mut s = match kept {
+                            Some(s) => s,
+                            None => Box::new(SamplerState::new()?),
+                        };
+                        let snap = s.refresh();
+                        Ok((snap, s))
+                    },
+                )
                 .await;
                 match join {
-                    Ok((snapshot, returned)) => {
+                    Ok(Ok((snapshot, returned))) => {
                         state = Some(returned);
                         json.publish(&snapshot);
                         readings.send_replace(Arc::new(snapshot));
                     }
+                    // Still no state; the next tick tries again.
+                    Ok(Err(e)) => tracing::warn!("sampler state rebuild failed: {e}"),
                     Err(e) => {
                         // The sampler must never die on a transient error;
                         // the state is rebuilt on the next tick. Previous
@@ -333,21 +404,19 @@ impl Sampler {
         Ok(())
     }
 
-    /// Changes the tick rate while running. The published snapshots stay
-    /// where they are (readers hold the same ``CachedJson``); only the
-    /// tick loop is started again.
-    pub fn set_interval(&mut self, interval_secs: f64) -> anyhow::Result<()> {
+    /// Changes the tick rate, whether the loop is running or not. A
+    /// running loop keeps its state, so its rates carry on from the last
+    /// reading and the process scan and disk re-scan keep their cadence:
+    /// nothing is rebuilt, re-read or published on the spot. The next tick
+    /// comes one new period after the last one, or at once if that time
+    /// has already passed.
+    pub fn set_interval(&mut self, interval_secs: f64) {
         let interval = tick_interval(interval_secs);
-        if interval == self.interval {
-            return Ok(());
-        }
-        let running = self.handle.is_some();
-        self.stop();
-        self.interval = interval;
-        if running {
-            self.start()?;
-        }
-        Ok(())
+        self.period.send_if_modified(|period| {
+            let changed = *period != interval;
+            *period = interval;
+            changed
+        });
     }
 
     pub fn stop(&mut self) {
@@ -355,5 +424,147 @@ impl Sampler {
         if let Some(h) = self.handle.take() {
             h.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tokio::sync::watch;
+    use tokio::time::{Instant, timeout};
+
+    use super::{Clock, Sampler, next_tick, tick_interval};
+
+    /// Far longer than any of these should take, so only a hang fails.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn the_tick_is_held_to_its_range() {
+        assert_eq!(tick_interval(1.0), Duration::from_secs(1));
+        assert_eq!(tick_interval(2.5), Duration::from_millis(2500));
+        assert_eq!(tick_interval(0.01), Duration::from_millis(100));
+        assert_eq!(tick_interval(-5.0), Duration::from_millis(100));
+        assert_eq!(tick_interval(f64::NAN), Duration::from_millis(100));
+        assert_eq!(tick_interval(f64::NEG_INFINITY), Duration::from_millis(100));
+        assert_eq!(tick_interval(1e12), Duration::from_secs(86_400));
+        assert_eq!(tick_interval(f64::INFINITY), Duration::from_secs(86_400));
+    }
+
+    #[test]
+    fn a_new_period_counts_from_the_last_tick() {
+        let last = Instant::now();
+        let second = Duration::from_secs(1);
+        // Not due yet: one new period after the last tick.
+        assert_eq!(
+            next_tick(last, 5 * second, last + second),
+            last + 5 * second
+        );
+        // Overdue: at once, rather than the ticks that were missed.
+        assert_eq!(
+            next_tick(last, second, last + 10 * second),
+            last + 10 * second
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shorter_period_does_not_wait_for_the_old_one() {
+        let (period, rx) = watch::channel(Duration::from_secs(3600));
+        let mut clock = Clock::new(rx);
+        period.send_replace(Duration::from_millis(100));
+        // Not an hour away: the new period, from when the clock started.
+        assert!(matches!(timeout(PATIENCE, clock.tick()).await, Ok(true)));
+        let first = Instant::now();
+        assert!(matches!(timeout(PATIENCE, clock.tick()).await, Ok(true)));
+        assert!(first.elapsed() >= Duration::from_millis(80));
+    }
+
+    #[tokio::test]
+    async fn an_overdue_tick_comes_once_and_not_as_a_burst() {
+        let (period, rx) = watch::channel(Duration::from_secs(3600));
+        let mut clock = Clock::new(rx);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Four of these periods have gone by since the clock started.
+        period.send_replace(Duration::from_millis(100));
+        assert!(matches!(timeout(PATIENCE, clock.tick()).await, Ok(true)));
+        // The one after it is a whole period later.
+        let first = Instant::now();
+        assert!(matches!(timeout(PATIENCE, clock.tick()).await, Ok(true)));
+        assert!(first.elapsed() >= Duration::from_millis(80));
+    }
+
+    #[tokio::test]
+    async fn a_longer_period_counts_from_the_last_tick() {
+        let (period, rx) = watch::channel(Duration::from_millis(50));
+        let mut clock = Clock::new(rx);
+        assert!(matches!(timeout(PATIENCE, clock.tick()).await, Ok(true)));
+        let last = Instant::now();
+        period.send_replace(Duration::from_millis(400));
+        assert!(matches!(timeout(PATIENCE, clock.tick()).await, Ok(true)));
+        assert!(last.elapsed() >= Duration::from_millis(350));
+    }
+
+    #[tokio::test]
+    async fn the_clock_stops_with_its_sampler() {
+        let (period, rx) = watch::channel(Duration::from_secs(3600));
+        let mut clock = Clock::new(rx);
+        drop(period);
+        assert!(matches!(timeout(PATIENCE, clock.tick()).await, Ok(false)));
+    }
+
+    #[test]
+    fn only_a_real_change_is_passed_on() {
+        let mut sampler = Sampler::new(1.0);
+        let mut period = sampler.period.subscribe();
+        sampler.set_interval(1.0);
+        assert!(!period.has_changed().unwrap());
+        sampler.set_interval(0.0001);
+        assert!(period.has_changed().unwrap());
+        assert_eq!(*period.borrow_and_update(), Duration::from_millis(100));
+        // The same tick, once held to its range.
+        sampler.set_interval(0.05);
+        assert!(!period.has_changed().unwrap());
+        assert_eq!(sampler.interval(), Duration::from_millis(100));
+    }
+
+    /// The real sampler, reading this machine.
+    #[tokio::test]
+    async fn a_rate_set_while_stopped_is_the_one_it_starts_at() {
+        let mut sampler = Sampler::new(3600.0);
+        sampler.set_interval(0.1);
+        assert_eq!(sampler.interval(), Duration::from_millis(100));
+        let mut readings = sampler.readings.subscribe();
+        sampler.start().unwrap();
+        // The seed, then a tick well within the hour it was made with.
+        readings.borrow_and_update();
+        assert!(matches!(
+            timeout(PATIENCE, readings.changed()).await,
+            Ok(Ok(()))
+        ));
+        sampler.stop();
+    }
+
+    /// The real sampler, reading this machine.
+    #[tokio::test]
+    async fn a_new_rate_retimes_the_running_loop_without_starting_it_again() {
+        let mut sampler = Sampler::new(3600.0);
+        let mut readings = sampler.readings.subscribe();
+        sampler.start().unwrap();
+        let seed = readings.borrow_and_update().clone();
+        // Let the loop get going, and settle in for its hour.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!readings.has_changed().unwrap());
+        sampler.set_interval(0.1);
+        // Nothing is rebuilt, so nothing new is published on the spot.
+        assert!(!readings.has_changed().unwrap());
+        assert!(Arc::ptr_eq(&seed, &readings.borrow()));
+        // And the next tick comes at the new rate, not an hour after the
+        // seed.
+        assert!(matches!(
+            timeout(PATIENCE, readings.changed()).await,
+            Ok(Ok(()))
+        ));
+        sampler.stop();
     }
 }

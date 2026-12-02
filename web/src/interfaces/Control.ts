@@ -1,5 +1,7 @@
-// The control API behind the Settings page. It exists only when the page is
-// shown in the Vigil window (see src/server/control.rs in the collector).
+// The control API behind the Settings page. It exists only on the
+// collector's private listener: the full dashboard's window's, or one
+// opened for development with VIGIL_CONTROL_PORT and VIGIL_CONTROL_TOKEN
+// (see src/server/control.rs in the collector).
 
 export interface Probe {
   name: string;

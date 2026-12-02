@@ -14,4 +14,18 @@ describe("Loading Store", () => {
     loading.toggle(true);
     expect(loading.loaded).toBe(true);
   });
+
+  it("drops an error once the overlay is taken down or starts again", () => {
+    const loading = useLoadingStore();
+
+    loading.setError("Unable to reach the system monitor. Trying again...");
+    expect(loading.error).toBe(true);
+    loading.toggle(false);
+    expect(loading.error).toBe(false);
+
+    loading.setError("Unable to reach the system monitor. Trying again...");
+    loading.toggle(true);
+    expect(loading.error).toBe(false);
+    expect(loading.message).toBe("");
+  });
 });

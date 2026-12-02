@@ -8,8 +8,9 @@
 //!   otherwise.
 //! - macOS has no such table to read.
 //!
-//! It is read once, at startup: modules aren't swapped while a machine
-//! runs. The parsing is a pure function over the table's bytes, so it is
+//! It is read when the sampler's state is built (at start, and again only
+//! after a failed tick): modules aren't swapped while a machine runs. The
+//! parsing is a pure function over the table's bytes, so it is
 //! unit-tested on every platform.
 
 /// What the fitted modules have in common. Either is empty where the

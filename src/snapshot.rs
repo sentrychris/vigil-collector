@@ -35,8 +35,8 @@ pub struct Cpu {
     /// CPU package temperature in °C. Serializes as the integer ``0`` when
     /// no sensor is available (matching psutil's behavior of returning
     /// ``0`` on platforms without thermal probes), and as a float
-    /// otherwise. Mixed JSON types preserve byte-compatibility with the
-    /// Python collector.
+    /// otherwise. The mixed JSON types keep this field as the Python
+    /// collector sent it.
     #[serde(serialize_with = "serialize_temp")]
     pub temp: f64,
     pub freq: f64,
@@ -57,8 +57,9 @@ fn serialize_temp<S: serde::Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
 pub struct Gpu {
     pub name: String,
-    /// How busy it is, in percent: its busiest engine (3D, video decode,
-    /// compute…), which is the figure Task Manager shows.
+    /// How busy it is, in percent. On Windows that is its busiest engine
+    /// (3D, video decode, compute…), the figure Task Manager shows; on
+    /// Linux, the driver's own figure (``gpu_busy_percent``).
     pub usage: f64,
     /// In °C, and the integer ``0`` where the driver doesn't say, like
     /// ``Cpu::temp``.
@@ -147,9 +148,12 @@ pub struct Process {
     /// CPU% of the group over the last scan, on sysinfo's scale: 100 is
     /// one whole core.
     pub cpu: f64,
-    /// How busy the group keeps the graphics card, in percent of the
-    /// card. Left out of the payload where that can't be told apart by
-    /// process (anywhere but Windows).
+    /// How busy the group keeps the graphics cards, in percent: each
+    /// member's busiest engine on any card, added up and held to 100.
+    /// Left out of the payload where that can't be told apart by process:
+    /// anywhere but Windows, on a PC without the GPU counters, and in the
+    /// scans taken before the counters' first reading (the seed's, at
+    /// least).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu: Option<f64>,
 }
@@ -180,7 +184,11 @@ pub struct NetIfaceStats {
     pub dropout: u64,
 }
 
-/// HTTP `/system` projection. Mirrors ``server/http/system.py``.
+/// HTTP `/system` projection. It began as the Python collector's
+/// ``server/http/system.py`` and has gained fields since: ``gpu``,
+/// ``processes_by_cpu``, ``processes_by_gpu``, ``cpu.name``, ``mem.type``
+/// and ``mem.manufacturer``, each process's ``gpu``, and each disk's
+/// ``label`` and ``io``.
 #[derive(Serialize)]
 pub struct HttpSystemView<'a> {
     pub cpu: &'a Cpu,
@@ -200,9 +208,10 @@ pub struct HttpSystemView<'a> {
     pub processes_by_gpu: &'a [Process],
 }
 
-/// WebSocket frame projection. Mirrors ``server/websocket/system.py``,
-/// with ``disks`` added — note: no `user`, no `platform`; `uptime` is
-/// top-level.
+/// WebSocket frame projection. It began as the Python collector's
+/// ``server/websocket/system.py`` and has gained ``disks`` and the same
+/// fields as ``HttpSystemView`` since — note: no `user`, no `platform`;
+/// `uptime` is top-level.
 #[derive(Serialize)]
 pub struct WsSystemView<'a> {
     pub cpu: &'a Cpu,

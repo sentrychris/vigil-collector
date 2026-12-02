@@ -7,8 +7,11 @@ export const useLoadingStore = defineStore("loading", {
     message: "",
   }),
   actions: {
+    /** Takes the overlay down (true) or puts it up (false). Either way,
+     *  an error it showed is over. */
     toggle(value: boolean) {
       this.loaded = value;
+      this.error = false;
       if (this.loaded) {
         this.setMessage("");
       }

@@ -141,6 +141,14 @@ pub(super) fn without_a_graphics_card(second: u32) -> Snapshot {
     s
 }
 
+/// The first machine as a collector that can tell each process's share
+/// of the card but sent no list by it.
+pub(super) fn without_a_list_by_gpu(second: u32) -> Snapshot {
+    let mut s = snapshot(second);
+    s.processes_by_gpu.clear();
+    s
+}
+
 /// The first machine with two more disks: a big one for games, nearly
 /// full and busy now and then, and a backup disk that mostly sleeps.
 pub(super) fn with_more_disks(second: u32) -> Snapshot {
@@ -270,6 +278,13 @@ impl Shown {
         let scale = self.surface.scale();
         let (x, y) = ((x * scale) as u32, (y * scale) as u32);
         self.frame.pixels[(y * self.frame.width + x) as usize].rgb()
+    }
+
+    /// Moves the pointer to a place given in layout pixels.
+    fn point(&mut self, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        self.surface.send(WindowEvent::PointerMoved { position });
+        self.paint();
     }
 
     fn click(&mut self, x: f32, y: f32) {
@@ -447,21 +462,59 @@ fn pressing_view_all_lists_every_process() {
     assert_ne!(below, shown.at(100.0, sixth_row_y + 30.0));
 }
 
+/// Where the process list's first row starts in a window 752 high, under
+/// the cards, the services and the list's own headings.
+const PROCESS_ROWS_Y: f32 =
+    33.0 + 8.0 + 5.0 * 52.0 + 2.0 * 9.0 + 46.0 + 6.0 + 34.0 + 6.0 + 34.0 + 22.0;
+/// The middle of the CPU, GPU and memory headings over them.
+const CPU_HEADING: (f32, f32) = (253.0, PROCESS_ROWS_Y - 11.0);
+const GPU_HEADING: (f32, f32) = (305.0, PROCESS_ROWS_Y - 11.0);
+const MEMORY_HEADING: (f32, f32) = (380.0, PROCESS_ROWS_Y - 11.0);
+/// A third of the way along the second row's bar. By processor that row
+/// is Code, at two fifths of the busiest; by graphics card it is Discord,
+/// at a seventh.
+const SECOND_ROW_BAR: (f32, f32) = (182.0, PROCESS_ROWS_Y + 22.0 + 11.0);
+
 #[test]
 fn pressing_the_gpu_heading_sorts_by_the_graphics_card() {
     let mut shown = Shown::new(420, 752, 1.0, true);
-    let rows_y = 33.0 + 8.0 + 5.0 * 52.0 + 2.0 * 9.0 + 46.0 + 6.0 + 34.0 + 6.0 + 34.0 + 22.0;
-    // A third of the way along the second row's bar. By processor that
-    // row is Code, at two fifths of the busiest; by graphics card it is
-    // Discord, at a seventh.
-    let bar = (182.0, rows_y + 22.0 + 11.0);
+    let bar = SECOND_ROW_BAR;
     let green = shown.at(bar.0, bar.1);
-    shown.click(305.0, rows_y - 11.0);
+    shown.click(GPU_HEADING.0, GPU_HEADING.1);
     shown.save("compact-processes-by-gpu");
     assert_ne!(green, shown.at(bar.0, bar.1));
     // And back by the processor's heading.
-    shown.click(253.0, rows_y - 11.0);
+    shown.click(CPU_HEADING.0, CPU_HEADING.1);
     assert_eq!(green, shown.at(bar.0, bar.1));
+}
+
+#[test]
+fn without_a_list_by_gpu_the_gpu_heading_is_only_words() {
+    let mut shown = Shown::of(without_a_list_by_gpu, 420, 752, 1.0, true);
+    let bar = SECOND_ROW_BAR;
+    let green = shown.at(bar.0, bar.1);
+    shown.save("compact-processes-no-list-by-gpu");
+    // The column is there, with each process's share of the card, but its
+    // heading doesn't light up under the pointer as the others do...
+    let before = shown.frame.pixels.clone();
+    shown.point(GPU_HEADING.0, GPU_HEADING.1);
+    assert!(before == shown.frame.pixels, "the GPU heading lit up");
+    shown.point(MEMORY_HEADING.0, MEMORY_HEADING.1);
+    assert!(
+        before != shown.frame.pixels,
+        "the memory heading didn't light up"
+    );
+    // ...and a press on it chooses nothing, so the list stays by the
+    // processor when a list by graphics card turns up later.
+    shown.click(GPU_HEADING.0, GPU_HEADING.1);
+    assert_eq!(green, shown.at(bar.0, bar.1));
+    shown.readings = snapshot;
+    shown.read(61);
+    shown.paint();
+    assert_eq!(green, shown.at(bar.0, bar.1));
+    // Where it can sort, it does.
+    shown.click(GPU_HEADING.0, GPU_HEADING.1);
+    assert_ne!(green, shown.at(bar.0, bar.1));
 }
 
 #[test]

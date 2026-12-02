@@ -1,11 +1,11 @@
 //! Which part of the window is under the pointer.
 //!
-//! The compact window has no title bar from Windows; the layout draws its
-//! own. Windows still does the moving and resizing, once it is told what
-//! each place stands for: the bar is what the window is dragged by, and a
-//! thin strip along the very top resizes it, as the top border of an
-//! ordinary window would. (The other three borders are outside the
-//! picture and Windows' own.)
+//! Vigil's own windows (the compact window and Settings) have no title bar
+//! from Windows; each layout draws its own. Windows still does the moving
+//! and resizing, once it is told what each place stands for: the bar is
+//! what the window is dragged by, and a thin strip along the very top
+//! resizes it, as the top border of an ordinary window would. (The other
+//! three borders are outside the picture and Windows' own.)
 
 /// How far down from the top edge counts as the edge, in layout pixels.
 const EDGE: f32 = 4.0;
@@ -24,8 +24,10 @@ pub enum Part {
 }
 
 /// The part at ``(x, y)`` in a window ``width`` wide, all in layout
-/// pixels. ``bar`` is the bar's height and ``controls`` where its switches
-/// and buttons begin; left of there it is bare apart from the logo.
+/// pixels. ``bar`` is the bar's height and ``controls`` where the first
+/// of its buttons (or the compact window's status badge) begins; left of
+/// there it has nothing to press, only the logo and, in Settings, the
+/// window's name.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn part_at(x: f32, y: f32, width: f32, bar: f32, controls: f32) -> Part {
     if y < EDGE {

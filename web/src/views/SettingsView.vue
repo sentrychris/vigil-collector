@@ -543,7 +543,7 @@ watch(
                   <div class="usage-fill" :style="{ width: `${usage}%` }"></div>
                 </div>
                 <div class="field-help">
-                  This window isn't counted and can't be locked out.
+                  Vigil's own windows aren't counted and can't be locked out.
                 </div>
 
                 <hr class="s-rule" />
@@ -673,7 +673,7 @@ watch(
                 <span>Follow</span>
               </label>
               <button type="button" class="s-btn" :disabled="busy.logs" @click="openLogs">
-                <font-awesome-icon icon="fa-solid fa-folder-open" /> Open log file
+                <font-awesome-icon icon="fa-solid fa-folder-open" /> Open log folder
               </button>
             </div>
             <div v-if="status.log_level_locked" class="field-help mb-2">
@@ -860,7 +860,7 @@ watch(
                     {{ notes.about.text }}
                   </span>
                   <span v-else class="s-note">
-                    Closing this window leaves Vigil running in the tray.
+                    Closing this page leaves Vigil running.
                   </span>
                 </div>
                 <div v-else class="quit-confirm" role="alertdialog" aria-label="Quit Vigil">

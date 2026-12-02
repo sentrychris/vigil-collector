@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, computed, onMounted, type Ref } from "vue";
+import { ref, computed, type Ref } from "vue";
 import { orderBy } from "lodash";
 import { sizeText } from "@/utilities/format-size";
 
@@ -12,9 +12,19 @@ const props = defineProps<{
   excludeColumns?: Array<string>;
 }>();
 
-const tableData = ref(props.data);
-const tableSortKey = ref("mem");
-const tableSortOrder: Ref<"asc" | "desc"> = ref("desc");
+// The column and direction the rows are sorted by: the caller's to begin
+// with, then the user's, from the headers. They stay as new data comes in,
+// so a live reading doesn't undo a sort the user chose.
+const tableSortKey = ref(props.sortKey ?? "mem");
+const tableSortOrder: Ref<"asc" | "desc"> = ref(props.sortOrder === "asc" ? "asc" : "desc");
+
+// The rows as shown: the data given, in that order. A nested table is a
+// single object, one row, with nothing to sort.
+const tableData = computed(() =>
+  props.nested
+    ? props.data
+    : orderBy(props.data ?? [], tableSortKey.value, tableSortOrder.value),
+);
 
 // Process memory (``mem``) arrives in MiB; show it in MiB / GiB / TiB.
 const formatCell = (key: string, value: unknown) =>
@@ -39,20 +49,25 @@ const getFilteredHeaders = (headers: string[]) => {
   return headers;
 };
 
+// The columns: the nested object's keys, or the first row's. None when
+// there are no rows yet.
+const headers = computed(() =>
+  getFilteredHeaders(Object.keys((props.nested ? props.data : props.data?.[0]) ?? {})),
+);
+
 const changeOrder = (key: string) => {
   tableSortKey.value = key;
   tableSortOrder.value = tableSortOrder.value === "asc" ? "desc" : "asc";
-  tableData.value = orderBy(tableData.value, key, tableSortOrder.value);
 };
 
 const transpose = () => {
   const response: Array<{ header: string; value: string }> = [];
 
-  for (const key in tableData) {
-    let value = tableData[key as keyof typeof tableData];
+  for (const key in props.data) {
+    let value = props.data[key];
 
     if (Number.isInteger(value)) {
-      value = parseFloat(tableData[key as keyof typeof tableData]).toFixed(2);
+      value = parseFloat(props.data[key]).toFixed(2);
     }
 
     response.push({
@@ -67,15 +82,6 @@ const transpose = () => {
 const verticalData = computed(() => {
   const data = transpose();
   return orderBy(data, props.sortKey, tableSortOrder.value);
-});
-
-onMounted(() => {
-  watch(
-    () => props.data,
-    () => {
-      tableData.value = props.data;
-    },
-  );
 });
 </script>
 
@@ -95,32 +101,10 @@ onMounted(() => {
     class="data-table table table-sm table-striped table-responsive-sm"
   >
     <thead>
-      <tr v-if="nested">
+      <tr>
         <th
           class="cursor-pointer"
-          v-for="(header, key) in getFilteredHeaders(Object.keys(tableData))"
-          :key="key"
-          @click="changeOrder(header)"
-        >
-          <span class="me-1 indicators">
-            <font-awesome-icon
-              v-if="tableSortOrder === 'asc' && tableSortKey === header"
-              :class="{ active: tableSortKey === header }"
-              icon="fa-solid fa-caret-up"
-            />
-            <font-awesome-icon
-              v-else
-              :class="{ active: tableSortKey === header }"
-              icon="fa-solid fa-caret-down"
-            />
-          </span>
-          {{ formatHeader(header) }}
-        </th>
-      </tr>
-      <tr v-else>
-        <th
-          class="cursor-pointer"
-          v-for="(header, key) in getFilteredHeaders(Object.keys(tableData[0]))"
+          v-for="(header, key) in headers"
           :key="key"
           @click="changeOrder(header)"
         >
@@ -143,7 +127,7 @@ onMounted(() => {
     <tbody v-if="nested">
       <tr>
         <td
-          v-for="(object, key) in getFilteredHeaders(Object.keys(tableData))"
+          v-for="(object, key) in headers"
           :key="key"
           :class="{ mono: isNumeric(tableData[object]) }"
         >

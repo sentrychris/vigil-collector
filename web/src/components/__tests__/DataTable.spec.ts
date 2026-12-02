@@ -58,4 +58,44 @@ describe("DataTable", () => {
     expect(cells[1].classes()).not.toContain("mono");
     expect(cells[2].classes()).not.toContain("mono");
   });
+
+  const names = (wrapper: ReturnType<typeof getWrapper>) =>
+    wrapper.findAll("tbody tr").map((row) => row.findAll("td")[2].text());
+
+  it("starts in the order asked for", () => {
+    const wrapper = mount(DataTable, {
+      props: { ...testProps, data: [...testProps.data].reverse(), sortKey: "mem", sortOrder: "desc" },
+      global: { stubs: ["FontAwesomeIcon"] },
+    });
+
+    expect(names(wrapper)).toEqual(["Xorg", "node"]);
+  });
+
+  it("keeps the user's sort when new data arrives", async () => {
+    const wrapper = getWrapper();
+
+    // Pressing a header sorts by it, the other way round from before.
+    await wrapper.findAll("th")[0].trigger("click");
+    expect(names(wrapper)).toEqual(["Xorg", "node"]);
+
+    // A live reading: the same processes and one more, by memory.
+    await wrapper.setProps({
+      data: [
+        { pid: 2001, username: "chris", name: "chrome", mem: 900 },
+        ...testProps.data,
+      ],
+    });
+    expect(names(wrapper)).toEqual(["Xorg", "node", "chrome"]);
+  });
+
+  it("draws an empty list as a table with no rows", () => {
+    const wrapper = mount(DataTable, {
+      props: { ...testProps, data: [] },
+      global: { stubs: ["FontAwesomeIcon"] },
+    });
+
+    expect(wrapper.find("table").exists()).toBe(true);
+    expect(wrapper.findAll("th")).toHaveLength(0);
+    expect(wrapper.findAll("td")).toHaveLength(0);
+  });
 });

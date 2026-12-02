@@ -114,7 +114,7 @@ function relTime(ts: number | null): string {
   flex-direction: column;
   /* Container query context — rows restack based on the card's own width,
      not the viewport width, so the layout adapts whether the card is in a
-     col-lg-4 slot or full-width on mobile. */
+     col-lg-6 slot or full-width on mobile. */
   container-type: inline-size;
   container-name: services;
 }

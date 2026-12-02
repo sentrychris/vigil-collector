@@ -35,11 +35,12 @@ use crate::cli::Cli;
 use crate::server::control::{Control, Panel};
 use crate::supervisor::{Command, Supervisor};
 
-/// The most live dashboards the desktop window's own listener serves.
-/// The window uses one; the rest allow for reloads that overlap.
+/// The most live dashboards the private listener serves. The full
+/// dashboard's window uses one; the rest allow for reloads that overlap.
 const WINDOW_MAX_WS: usize = 8;
-/// Whether this build has the Vigil window (see ``window.rs`` and the
-/// ``window-on-mingw`` feature in Cargo.toml).
+/// Whether this build has the full dashboard's window, the WebView2 one
+/// (see ``window.rs`` and the ``window-on-mingw`` feature in Cargo.toml).
+/// The Vigil window, the compact one, is in every Windows build.
 const HAS_WINDOW: bool = cfg!(all(
     windows,
     any(target_env = "msvc", feature = "window-on-mingw")
@@ -51,8 +52,9 @@ const HAS_WINDOW: bool = cfg!(all(
 const CONTROL_PORT_ENV: &str = "VIGIL_CONTROL_PORT";
 const CONTROL_TOKEN_ENV: &str = "VIGIL_CONTROL_TOKEN";
 
-// Single-threaded runtime: the workload is one 1 Hz sampler + a low double-
-// digit number of WebSocket clients on cooperative tasks. A multi-threaded
+// Single-threaded runtime: the workload is one sampler (a tick every
+// ``ws_push_interval``, a second by default) + a low double-digit number
+// of WebSocket clients on cooperative tasks. A multi-threaded
 // scheduler would allocate per-core worker threads (each with a 2 MB stack),
 // which dominates idle RSS without buying any throughput we actually need.
 // Heavy refresh work still happens off-runtime via ``spawn_blocking``.
@@ -122,8 +124,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Requests from the tray menu and Settings.
     let (commands, mut requests) = mpsc::unbounded_channel::<Command>();
-    // What Settings shows and changes, whether it is Vigil's own window
-    // or the page in the full dashboard's.
+    // What Settings shows and changes. The Settings window calls it
+    // directly; the web dashboard's Settings page reaches it through the
+    // control API on the private listener.
     let panel = Panel {
         commands: commands.clone(),
         status: supervisor.status(),
@@ -132,7 +135,8 @@ async fn main() -> anyhow::Result<()> {
         started: Instant::now(),
     };
 
-    // The desktop window's private listener, with the control API.
+    // The private listener the full dashboard's window loads from, with
+    // the control API.
     let window = private_listener(tray_mode && HAS_WINDOW).await;
     let window_stop = Arc::new(Notify::new());
     let mut window_endpoint = None;
@@ -160,14 +164,15 @@ async fn main() -> anyhow::Result<()> {
         None => None,
     };
 
-    // The tray menu and Settings can start the server again, so with
-    // either of them the process stays when the server stops.
+    // The tray menu and Settings (through the control API) can start the
+    // server again, so with either of them the process stays when the
+    // server stops by itself.
     if tray_mode || window_task.is_some() {
         supervisor.stay_up();
     }
 
     #[cfg(windows)]
-    let tray = if tray_mode {
+    let mut tray = if tray_mode {
         let url = format!("http://{}", server::browsable(listener.local_addr()?));
         let window = window_endpoint
             .take()
@@ -185,20 +190,25 @@ async fn main() -> anyhow::Result<()> {
             panel: panel.clone(),
             full: window,
         };
-        match tray::Tray::start(url, commands.clone(), active_ws.clone(), own) {
-            Ok(tray) => Some(tray),
-            Err(e) => {
-                tracing::warn!("No tray icon: {e}");
-                None
-            }
-        }
+        // This copy has no console, so without the tray's window nothing
+        // could show it, quit it or tell it Windows is signing out. That
+        // ends it here, before it says it is listening, so the launcher
+        // reports why. (An icon the taskbar can't take yet is no reason:
+        // the tray adds it when it can.)
+        Some(tray::Tray::start(
+            url,
+            commands.clone(),
+            active_ws.clone(),
+            own,
+        )?)
     } else {
         None
     };
     #[cfg(not(windows))]
     let _ = (&window_endpoint, tray_mode);
-    // From here only the tray and the control API hold a sender, so with
-    // neither of them the supervisor waits on signals alone.
+    // From here only the tray and the control API hold a sender. With
+    // neither of them the supervisor waits for a signal, or for the server
+    // to stop by itself, which then ends the process.
     drop(panel);
     drop(commands);
 
@@ -219,11 +229,18 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let result = supervisor.run(&mut requests, wait_for_signal()).await;
+    // Nothing more is taken: a request still queued, or sent from now on
+    // (by Settings, say), is told at once that Vigil is shutting down.
+    drop(requests);
 
-    // Removes the icon and closes the window first, so quitting looks
-    // immediate while connections are closed properly behind it.
+    // The icon goes and the windows close straight away, so quitting
+    // looks immediate while connections are closed properly behind it.
+    // The tray thread is only waited for at the end: when Windows is
+    // signing out, it holds the session open until this shutdown is done.
     #[cfg(windows)]
-    drop(tray);
+    if let Some(tray) = tray.as_mut() {
+        tray.close();
+    }
     supervisor.shutdown().await;
     if let Some(mut task) = window_task {
         window_stop.notify_one();
@@ -234,15 +251,20 @@ async fn main() -> anyhow::Result<()> {
             task.abort();
         }
     }
+    // Lets a sign-out go on, and waits for the tray thread to end.
+    #[cfg(windows)]
+    drop(tray);
 
     result
 }
 
-/// Opens the desktop window's private listener: loopback only, on the
-/// port it used last time if that is still free (see
-/// ``config::window_port``), with a token made for this run. ``None``
-/// when this run has no window, or the listener couldn't be opened (the
-/// tray then opens the browser instead).
+/// Opens the private listener the full dashboard's window loads from:
+/// loopback only, on the port it used last time if that is still free
+/// (see ``config::window_port``), with a token made for this run. With
+/// ``CONTROL_PORT_ENV`` and ``CONTROL_TOKEN_ENV`` set, it is opened on that
+/// port with that token instead, window or not. ``None`` when this run has
+/// no window, or the listener couldn't be opened (the tray then opens the
+/// full dashboard in the browser instead).
 async fn private_listener(window: bool) -> Option<(tokio::net::TcpListener, String)> {
     use std::net::{Ipv4Addr, SocketAddr};
     let local = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -278,7 +300,9 @@ async fn private_listener(window: bool) -> Option<(tokio::net::TcpListener, Stri
         None => match tokio::net::TcpListener::bind(local(0)).await {
             Ok(listener) => listener,
             Err(e) => {
-                tracing::warn!("No Vigil window: could not open its local listener: {e}");
+                tracing::warn!(
+                    "No window for the full dashboard: could not open its local listener: {e}"
+                );
                 return None;
             }
         },
@@ -308,10 +332,13 @@ async fn wait_for_signal() {
     }
 }
 
-/// Windows has no SIGTERM. Ctrl-C and Ctrl-Break come from the console;
-/// closing the console window, logging off and shutting down arrive as
-/// their own control events and give the process a few seconds to exit,
-/// so listen for all of them.
+/// Windows has no SIGTERM. Ctrl-C and Ctrl-Break come from the console,
+/// and closing the console window arrives as its own control event, which
+/// gives the process a few seconds to exit. Logging off and shutting down
+/// have control events too, but Windows sends them only to services, and
+/// never to a process that has loaded user32.dll, as Vigil has: it ends a
+/// ``--foreground`` copy then without one. They are listened for all the
+/// same, as they cost nothing.
 #[cfg(windows)]
 async fn wait_for_signal() {
     use tokio::signal::windows;

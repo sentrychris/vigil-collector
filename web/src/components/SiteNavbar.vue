@@ -6,6 +6,7 @@ import { useSystemStore } from "@/stores/system";
 import { useControlStore } from "@/stores/control";
 import { useWindowFrame } from "@/composables/useWindowFrame";
 import { useCompactLayout } from "@/composables/useCompactLayout";
+import type { ConnectionStatus } from "@/interfaces/types/ConnectionTypes";
 import PageHeader from "@/components/PageHeader.vue";
 import SiteLogo from "@/components/SiteLogo.vue";
 
@@ -15,8 +16,25 @@ const control = useControlStore();
 const frame = useWindowFrame();
 const { compact } = useCompactLayout();
 
-// In the Vigil window this bar is the title bar: pressing an empty part of
-// it moves the window, and a double press maximises it or puts it back.
+// What the status chip says for each state of the dashboard's data.
+const pollSeconds = config.services.pollInterval / 1000;
+const STATUS: Record<ConnectionStatus, { text: string; title: string }> = {
+  live: { text: "LIVE", title: "Live readings are arriving" },
+  connecting: { text: "CONNECTING", title: "Opening the live feed" },
+  reconnecting: {
+    text: "RECONNECTING",
+    title: "The live feed was lost. Trying again, with the last snapshot shown meanwhile",
+  },
+  static: { text: "STATIC", title: `A snapshot, read again every ${pollSeconds} seconds` },
+  offline: {
+    text: "OFFLINE",
+    title: `The snapshot couldn't be read again. Trying every ${pollSeconds} seconds`,
+  },
+};
+
+// In the full dashboard's window this bar is the title bar: pressing an
+// empty part of it moves the window, and a double press maximises it or
+// puts it back.
 function barPressed(event: MouseEvent) {
   if (!frame.framed.value || event.button !== 0) return;
   const target = event.target as Element | null;
@@ -40,7 +58,8 @@ const node = computed(() => {
     <div class="container-fluid py-2 nav-container">
       <RouterLink class="navbar-brand d-flex align-items-center gap-3" to="/">
         <SiteLogo />
-        <!-- The Vigil window's bar is a title bar: the mark alone. -->
+        <!-- In the full dashboard's window the bar is a title bar: the mark
+             alone. -->
         <PageHeader
           v-if="!frame.framed.value"
           :decor-title="config.app.name"
@@ -63,16 +82,17 @@ const node = computed(() => {
         <ul class="navbar-nav me-auto mb-0"></ul>
 
         <div class="nav-controls">
-          <!-- Status indicator -->
+          <!-- Status indicator: the mode chosen with the live switch, and
+               whether its data is coming. -->
           <span
             v-if="$route.name !== 'settings'"
             class="status-chip"
-            :class="`status-${system.connectionType}`"
+            :class="`status-${system.status}`"
+            :title="STATUS[system.status].title"
+            role="status"
           >
             <span class="status-dot"></span>
-            <span class="status-text">{{
-              system.connectionType === "websocket" ? "LIVE" : "STATIC"
-            }}</span>
+            <span class="status-text">{{ STATUS[system.status].text }}</span>
           </span>
 
           <!-- Node identifier -->
@@ -83,8 +103,8 @@ const node = computed(() => {
 
           <span class="control-divider" aria-hidden="true"></span>
 
-          <!-- Settings: only in the Vigil window, where it is a window
-               of its own that the collector opens. -->
+          <!-- Settings: in the full dashboard's window, where it is a
+               window of its own that the collector opens. -->
           <button
             v-if="control.available && frame.framed.value && $route.name !== 'settings'"
             type="button"
@@ -96,7 +116,8 @@ const node = computed(() => {
             <font-awesome-icon icon="fa-solid fa-gear" />
           </button>
           <!-- The same settings as a page, where there is no such window
-               to ask for. -->
+               to ask for: a browser on a private listener, in development
+               (VIGIL_CONTROL_PORT and VIGIL_CONTROL_TOKEN). -->
           <RouterLink
             v-else-if="control.available"
             class="nav-button"
@@ -161,7 +182,8 @@ const node = computed(() => {
       </div>
     </div>
 
-    <!-- The Vigil window's own buttons; it has no title bar but this one. -->
+    <!-- The window's own buttons: the full dashboard's window has no title
+         bar but this one. -->
     <template v-if="frame.framed.value">
       <div class="window-buttons">
         <button
@@ -293,9 +315,15 @@ const node = computed(() => {
   background: currentColor;
   box-shadow: 0 0 10px currentColor;
 }
-.status-websocket { color: #34d399; }
-.status-http      { color: #fbbf24; }
-.status-websocket .status-dot {
+.status-live         { color: #34d399; }
+.status-connecting   { color: #94a3b8; }
+.status-reconnecting { color: #f87171; }
+.status-static       { color: #fbbf24; }
+.status-offline      { color: #f87171; }
+/* Pulses while readings arrive, and while the feed is being tried. */
+.status-live .status-dot,
+.status-connecting .status-dot,
+.status-reconnecting .status-dot {
   animation: live-pulse 1.4s ease-in-out infinite;
 }
 
@@ -346,7 +374,7 @@ button.nav-button {
   border-color: rgba(255, 255, 255, 0.18);
 }
 
-/* ---------- The Vigil window's title bar ---------- */
+/* ---------- Title bar of the full dashboard's window ---------- */
 /* One slim row, as on any desktop program: the mark on the left, then the
    dashboard's controls and the window's own buttons on the right. */
 .site-navbar.is-window {
@@ -464,9 +492,9 @@ button.nav-button {
   cursor: nesw-resize;
 }
 
-/* ---------- The bar of the small window ---------- */
+/* ---------- The bar of the narrow window ---------- */
 /* Everything a size down, so the bar is in proportion to the compact
-   dashboard beneath it. */
+   dashboard beneath it (see useCompactLayout). */
 .site-navbar.is-compact { --bar-height: 32px; }
 .is-compact .nav-container {
   padding: 0 calc(120px + 0.4rem) 0 0.6rem !important;

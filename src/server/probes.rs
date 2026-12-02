@@ -22,12 +22,14 @@ pub struct ProbesResponse {
 }
 
 /// Probe all configured targets concurrently. Settings (probe list +
-/// timeout) are re-read on every call so operators can edit
-/// ``~/.vigil-collector/settings.json`` without restarting. The timeout is
-/// applied per request, which takes precedence over the shared client's.
+/// timeout) are read again on every call so operators can edit
+/// ``~/.vigil-collector/settings.json`` without restarting. The read
+/// happens on the blocking pool and never writes the file (see
+/// ``config::peek_settings``). The timeout is applied per request, which
+/// takes precedence over the shared client's.
 pub async fn run(client: &Client) -> ProbesResponse {
-    let settings = config::read_settings();
-    let timeout = Duration::from_secs_f64(settings.probe_timeout.max(0.1));
+    let settings = config::peek_settings_off_thread().await;
+    let timeout = probe_timeout(settings.probe_timeout);
 
     let tasks = settings
         .probes
@@ -36,6 +38,21 @@ pub async fn run(client: &Client) -> ProbesResponse {
     ProbesResponse {
         probes: join_all(tasks).await,
     }
+}
+
+/// How long each check may take, from the file's ``probe_timeout``. The
+/// file can be edited by hand, so any number is accepted: one outside the
+/// range Settings allows (0.1 to 120 s) is brought inside it, and one
+/// that isn't a number at all (NaN, infinity) means the default 5 s.
+/// ``Duration::from_secs_f64`` would panic on a negative, huge or
+/// non-finite value, and a release build aborts on a panic.
+fn probe_timeout(secs: f64) -> Duration {
+    let secs = if secs.is_finite() {
+        secs.clamp(config::MIN_PROBE_TIMEOUT, config::MAX_PROBE_TIMEOUT)
+    } else {
+        config::DEFAULT_PROBE_TIMEOUT
+    };
+    Duration::from_secs_f64(secs)
 }
 
 async fn probe_one(client: &Client, name: String, url: String, timeout: Duration) -> ProbeResult {
@@ -81,5 +98,43 @@ async fn probe_one(client: &Client, name: String, url: String, timeout: Duration
             latency_ms: elapsed_ms(),
             error: Some(e.to_string()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::probe_timeout;
+
+    #[test]
+    fn a_timeout_in_range_is_used_as_it_is() {
+        assert_eq!(probe_timeout(5.0), Duration::from_secs(5));
+        assert_eq!(probe_timeout(2.5), Duration::from_millis(2500));
+        assert_eq!(probe_timeout(0.1), Duration::from_millis(100));
+        assert_eq!(probe_timeout(120.0), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn any_hand_edited_timeout_becomes_a_duration_without_panicking() {
+        let shortest = Duration::from_millis(100);
+        let longest = Duration::from_secs(120);
+        let default = Duration::from_secs(5);
+        // Too short, zero or negative: the shortest Settings allows.
+        assert_eq!(probe_timeout(0.01), shortest);
+        assert_eq!(probe_timeout(0.0), shortest);
+        assert_eq!(probe_timeout(-0.0), shortest);
+        assert_eq!(probe_timeout(-3.0), shortest);
+        assert_eq!(probe_timeout(f64::MIN), shortest);
+        // Too long, including past what a ``Duration`` can hold: the
+        // longest.
+        assert_eq!(probe_timeout(600.0), longest);
+        assert_eq!(probe_timeout(1.9e19), longest);
+        assert_eq!(probe_timeout(1e300), longest);
+        assert_eq!(probe_timeout(f64::MAX), longest);
+        // Not a number at all: the default.
+        assert_eq!(probe_timeout(f64::NAN), default);
+        assert_eq!(probe_timeout(f64::INFINITY), default);
+        assert_eq!(probe_timeout(f64::NEG_INFINITY), default);
     }
 }

@@ -1,5 +1,5 @@
 /**
- * The Vigil window's title bar, from the page's side.
+ * The title bar of the full dashboard's window, from the page's side.
  *
  * The desktop window has no title bar of its own: the navbar draws the
  * minimise, maximise and close buttons and is what the window is dragged

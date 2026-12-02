@@ -183,55 +183,78 @@ impl Write for BufferWriter {
     }
 }
 
-/// The log file, once it has been opened, and how much has been written
-/// to it since it was last empty.
+/// The log file, once it has been opened, how much has been written to
+/// it since it was last empty, and whether logging is on.
 struct LogFile {
     file: Option<File>,
     written: u64,
+    /// The ``logging_enabled`` switch. While it is off nothing is written
+    /// to the file, whatever ``RUST_LOG`` lets through to the console and
+    /// the buffer. The file stays open, so turning logging on again
+    /// carries on where it left off.
+    on: bool,
 }
 
-static FILE: Mutex<LogFile> = Mutex::new(LogFile {
-    file: None,
-    written: 0,
-});
-
-/// Opens (and clears) the log file unless it is already open. A file that
-/// can't be opened (read-only home, locked by another program) is
-/// reported on stderr and skipped instead of stopping the collector.
-fn ensure_log_file() {
-    let mut state = lock(&FILE);
-    if state.file.is_some() {
-        return;
-    }
-    match open_log_file() {
-        Ok(file) => {
-            state.file = Some(file);
-            state.written = 0;
+impl LogFile {
+    const fn new() -> Self {
+        Self {
+            file: None,
+            written: 0,
+            on: false,
         }
-        Err(e) => eprintln!(
-            "vigil-collector: file logging disabled, cannot open {}: {e}",
-            log_file_path().display()
-        ),
+    }
+
+    /// Turns writing on or off. The first time it is turned on the file
+    /// is opened with ``open``, which empties it; after that it is only
+    /// switched. A file that can't be opened (read-only home, locked by
+    /// another program) is reported on stderr and skipped instead of
+    /// stopping the collector, and tried again the next time.
+    fn switch(&mut self, on: bool, open: impl FnOnce() -> io::Result<File>) {
+        self.on = on;
+        if !on || self.file.is_some() {
+            return;
+        }
+        match open() {
+            Ok(file) => {
+                self.file = Some(file);
+                self.written = 0;
+            }
+            Err(e) => eprintln!(
+                "vigil-collector: file logging disabled, cannot open {}: {e}",
+                log_file_path().display()
+            ),
+        }
+    }
+
+    /// Writes ``buf`` to the file, if logging is on and the file is open.
+    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+        let (true, Some(file)) = (self.on, self.file.as_mut()) else {
+            return Ok(());
+        };
+        if self.written + buf.len() as u64 > FILE_LIMIT {
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            self.written = 0;
+        }
+        file.write_all(buf)?;
+        self.written += buf.len() as u64;
+        Ok(())
     }
 }
 
-/// Writes formatted log events to the log file, if it is open.
+static FILE: Mutex<LogFile> = Mutex::new(LogFile::new());
+
+/// Turns writing to the log file on or off (see ``LogFile::switch``).
+fn switch_log_file(on: bool) {
+    lock(&FILE).switch(on, open_log_file);
+}
+
+/// Writes formatted log events to the log file, while logging is on.
 struct FileWriter;
 
 impl Write for FileWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut state = lock(&FILE);
-        let LogFile { file, written } = &mut *state;
-        let Some(file) = file else {
-            return Ok(buf.len());
-        };
-        if *written + buf.len() as u64 > FILE_LIMIT {
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            *written = 0;
-        }
-        file.write_all(buf)?;
-        *written += buf.len() as u64;
+        lock(&FILE).write(buf)?;
         Ok(buf.len())
     }
 
@@ -271,16 +294,15 @@ pub fn env_override() -> bool {
     CONTROL.get().is_some_and(|c| c.env_override)
 }
 
-/// Changes the level while running, and opens the log file if logging has
-/// just been turned on. Does nothing to the level when ``RUST_LOG`` is
-/// set.
+/// Changes the level while running, and turns writing to the log file on
+/// or off (opening it, and so emptying it, the first time logging is
+/// turned on). When ``RUST_LOG`` is set the level is left to it, but the
+/// switch still decides whether the file is written.
 pub fn apply(level: &str, enabled: bool) {
     let Some(control) = CONTROL.get() else {
         return;
     };
-    if enabled {
-        ensure_log_file();
-    }
+    switch_log_file(enabled);
     if !control.env_override {
         let filter = EnvFilter::new(directive(level, enabled));
         if let Err(e) = control.filter.modify(|f| *f = filter) {
@@ -289,10 +311,15 @@ pub fn apply(level: &str, enabled: bool) {
     }
 }
 
-/// Initialize tracing once. Clears the existing log file on startup and
-/// writes to the file, stdout and an in-memory buffer of recent lines
-/// (shown in Settings). ``enabled = false`` mutes all three; the
-/// level and the switch can be changed later with ``apply``.
+/// Initialize tracing once. Writes to stdout, the log file and an
+/// in-memory buffer of recent lines (shown in Settings). The level is
+/// ``RUST_LOG`` when that is set and valid, else ``level``.
+/// ``enabled = false`` keeps the file from being written, and without
+/// ``RUST_LOG`` it mutes stdout and the buffer too. The log file is
+/// opened, and emptied, only when logging is on: here at startup, or the
+/// first time ``apply`` turns it on, so a run that starts with logging
+/// off leaves the last run's log as it was. The level and the switch can
+/// be changed later with ``apply``.
 pub fn init(level: &str, enabled: bool) {
     let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
 
@@ -312,9 +339,7 @@ pub fn init(level: &str, enabled: bool) {
         .with_level(true)
         .with_timer(ClassicTimer { offset });
 
-    if enabled {
-        ensure_log_file();
-    }
+    switch_log_file(enabled);
     let file_layer = tracing_subscriber::fmt::layer()
         .with_writer(|| FileWriter)
         .with_ansi(false)
@@ -344,7 +369,48 @@ pub fn init(level: &str, enabled: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Buffer, directive};
+    use std::fs::{self, OpenOptions};
+
+    use super::{Buffer, LogFile, directive};
+
+    #[test]
+    fn the_file_is_written_only_while_logging_is_on() {
+        let path = std::env::temp_dir().join(format!("vigil-log-test-{}.log", std::process::id()));
+        fs::write(&path, "last run\n").unwrap();
+        let read = || fs::read_to_string(&path).unwrap();
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&path)
+        };
+
+        // Off from the start: the file isn't even opened, so the last
+        // run's log is left as it was.
+        let mut log = LogFile::new();
+        log.switch(false, || panic!("opened with logging off"));
+        log.write(b"muted\n").unwrap();
+        assert_eq!(read(), "last run\n");
+
+        // Turned on: opened, and so emptied, then written.
+        log.switch(true, open);
+        log.write(b"one\n").unwrap();
+        assert_eq!(read(), "one\n");
+
+        // Turned off: nothing more is written.
+        log.switch(false, || panic!("opened again"));
+        log.write(b"muted\n").unwrap();
+        assert_eq!(read(), "one\n");
+
+        // On again: it carries on in the same file, which isn't emptied.
+        log.switch(true, || panic!("opened again"));
+        log.write(b"two\n").unwrap();
+        assert_eq!(read(), "one\ntwo\n");
+
+        drop(log);
+        let _ = fs::remove_file(&path);
+    }
 
     #[test]
     fn buffer_keeps_the_newest_lines_and_numbers_them() {

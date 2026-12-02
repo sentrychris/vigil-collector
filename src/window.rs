@@ -38,17 +38,17 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HICON, HTCAPTION,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, PostMessageW, RegisterClassW,
-    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCLBUTTONDOWN,
-    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IsZoomed, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, ShowWindow, WM_APP, WM_CLOSE, WM_DPICHANGED, WM_GETMINMAXINFO, WM_NCCALCSIZE,
+    WM_NCLBUTTONDOWN, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use wry::raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
 };
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
-use crate::config::{self, WindowKind};
+use crate::config::{self, WindowKind, is_web_address};
 use crate::frame;
 use crate::tray::{open_external, wide};
 
@@ -194,7 +194,9 @@ impl HasWindowHandle for Parent {
 /// front. ``origin`` is the private listener
 /// (``http://127.0.0.1:<port>``) and ``token`` its secret for this run.
 /// An error means there is no window to show (most likely no WebView2 on
-/// this computer) and the caller should fall back to the browser.
+/// this computer) and the caller should fall back to the browser. Vigil
+/// being told to quit while the control is made isn't one: there is no
+/// window then, and nothing should open in its place.
 pub fn show(origin: &str, token: &str) -> Result<(), String> {
     let existing = WINDOW.with_borrow(|w| w.as_ref().map(|w| w.hwnd));
     if let Some(hwnd) = existing {
@@ -272,9 +274,33 @@ fn create(origin: &str, token: &str) -> Result<(), String> {
                 DestroyWindow(hwnd);
                 frame::destroy_icons(icons);
             }
-            Err(e)
+            not_made(e)
         }
     }
+}
+
+/// What ``show`` makes of a WebView2 control that couldn't be made.
+///
+/// While it waits for WebView2, ``wry`` runs a message loop of its own
+/// (webview2-com's ``wait_with_pump``), which stops at ``WM_QUIT`` and
+/// keeps that message to itself. So when Vigil quits while the control is
+/// being made (the tray's window is closed, or the session ends), the quit
+/// is posted again, or the tray's own loop would wait for it forever. Its
+/// code is lost, but the tray's loop doesn't read it.
+fn not_made(error: wry::Error) -> Result<(), String> {
+    if !told_to_quit(&error) {
+        return Err(error.to_string());
+    }
+    // SAFETY: a plain call on this thread.
+    unsafe { PostQuitMessage(0) };
+    Ok(())
+}
+
+/// Whether making the control stopped because this thread was told to
+/// quit: ``wait_with_pump`` then gives up with ``TaskCanceled``, and
+/// never otherwise.
+fn told_to_quit(error: &wry::Error) -> bool {
+    matches!(error, wry::Error::WebView2Error(e) if e.to_string() == "TaskCanceled")
 }
 
 /// Remembers where the window is, for the next time it is opened.
@@ -287,7 +313,7 @@ fn remember_place(hwnd: HWND) {
 /// Does what the page's title bar asked for.
 ///
 /// # Safety
-/// ``hwnd`` must be this thread's live Vigil window.
+/// ``hwnd`` must be this thread's live full dashboard window.
 unsafe fn page_asked(hwnd: HWND, ask: Ask) {
     // SAFETY (caller): plain calls on this thread's own window.
     unsafe {
@@ -322,7 +348,7 @@ unsafe fn page_asked(hwnd: HWND, ask: Ask) {
 /// for any other window.
 ///
 /// # Safety
-/// ``hwnd`` must be this thread's live Vigil window.
+/// ``hwnd`` must be this thread's live full dashboard window.
 unsafe fn begin_move_or_size(hwnd: HWND, hit: u32) {
     // SAFETY (caller): ``hwnd`` is live; ``at`` is a valid out-pointer.
     unsafe {
@@ -364,8 +390,8 @@ fn tell_page(hwnd: HWND) {
     });
 }
 
-/// The compact window's theme switch was used: has the page follow, if
-/// the window is open.
+/// The theme was changed with the compact window's moon button: has the
+/// page follow, if the window is open.
 pub fn set_theme(dark: bool) {
     let script = format!(
         "window.dispatchEvent(new CustomEvent('vigil:theme', {{ detail: '{}' }}))",
@@ -381,8 +407,8 @@ pub fn set_theme(dark: bool) {
 }
 
 /// Shows or hides the WebView2 control. A minimised window's page still
-/// counts as visible and goes on drawing its charts, sixty times a second,
-/// for nobody; hiding the control is what tells the page to stop.
+/// counts as visible and goes on drawing its charts, up to thirty times a
+/// second, for nobody; hiding the control is what tells the page to stop.
 fn show_page(shown: bool) {
     WINDOW.with(|window| {
         if let Ok(window) = window.try_borrow()
@@ -398,7 +424,7 @@ fn show_page(shown: bool) {
 /// private listener. Its first address carries the token, which the
 /// listener swaps for a session cookie before sending it on to the
 /// dashboard.
-fn webview(hwnd: HWND, origin: &str, token: &str) -> Result<WebView, String> {
+fn webview(hwnd: HWND, origin: &str, token: &str) -> wry::Result<WebView> {
     let url = format!("{origin}/control/session?token={token}");
 
     // Links that leave the dashboard (the footer's, say) open in the
@@ -449,11 +475,6 @@ fn webview(hwnd: HWND, origin: &str, token: &str) -> Result<WebView, String> {
             NewWindowResponse::Deny
         })
         .build(&Parent(hwnd))
-        .map_err(|e| e.to_string())
-}
-
-fn is_web_address(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
 }
 
 /// Where WebView2 keeps the window's profile:
@@ -467,8 +488,14 @@ fn data_dir() -> std::path::PathBuf {
 
 /// Closes the window, if it is open: the WebView2 control (and with it
 /// the browser processes) first, then the window around it.
+///
+/// Safe to call again, and from a message that arrives while this thread
+/// is busy with the window (the tray's ``WM_ENDSESSION``, say, while a
+/// script is being handed to the page or the control is still being
+/// made): then it is left open, and the next call closes it.
 pub fn close() {
-    let Some(window) = WINDOW.take() else {
+    let window = WINDOW.with(|window| window.try_borrow_mut().ok()?.take());
+    let Some(window) = window else {
         return;
     };
     remember_place(window.hwnd);
@@ -539,9 +566,26 @@ unsafe extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_QUIT};
+
     use super::{
-        Ask, POINT, is_web_address, point_lparam, start_in_theme, theme_from_page, theme_word,
+        Ask, CreateWindowExW, DestroyWindow, POINT, Parent, PostQuitMessage, WINDOW, WebContext,
+        WebViewBuilder, close, is_web_address, not_made, point_lparam, start_in_theme,
+        theme_from_page, theme_word, told_to_quit, wide,
     };
+
+    #[test]
+    fn closing_can_be_asked_for_again_and_at_any_moment() {
+        // With nothing open, nothing happens, however often.
+        close();
+        close();
+        // Nor does anything go wrong when it is asked for while the window
+        // is being looked at, as by a message that arrives while a script
+        // is handed to the page.
+        WINDOW.with_borrow(|_| close());
+        assert!(WINDOW.with_borrow(Option::is_none));
+    }
 
     #[test]
     fn themes_go_to_the_page_and_back_by_name() {
@@ -578,10 +622,75 @@ mod tests {
         );
     }
 
+    /// Takes this thread's quit message, if one is waiting. Says whether
+    /// there was one.
+    fn quit_waiting() -> bool {
+        // SAFETY: ``msg`` is a valid out-pointer for the call.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) != 0
+        }
+    }
+
+    #[test]
+    fn a_quit_while_the_control_is_made_still_ends_the_tray() {
+        // As on the tray thread: single-threaded COM, and a window for the
+        // control to go in.
+        // SAFETY: plain calls on this thread, with a string that outlives
+        // them.
+        let parent = unsafe {
+            CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            let class = wide("STATIC");
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+        assert!(!parent.is_null());
+        // Vigil is told to quit before WebView2 has answered.
+        // SAFETY: a plain call on this thread.
+        unsafe { PostQuitMessage(0) };
+        let folder =
+            std::env::temp_dir().join(format!("vigil-webview2-test-{}", std::process::id()));
+        let mut context = WebContext::new(Some(folder));
+        let built = WebViewBuilder::new_with_web_context(&mut context)
+            .with_url("about:blank")
+            .build(&Parent(parent));
+        let error = built.err().expect("no control is made once told to quit");
+        // Without WebView2 on this computer it fails before it waits, and
+        // the browser stands in for the window as usual. With it, nothing
+        // opens in the browser while Vigil quits.
+        let quitting = told_to_quit(&error);
+        assert_eq!(not_made(error).is_ok(), quitting);
+        // Either way the quit is there for the tray's own loop, which
+        // would otherwise wait for it forever.
+        assert!(quit_waiting());
+        // SAFETY: the window was made above, on this thread.
+        unsafe { DestroyWindow(parent) };
+    }
+
+    #[test]
+    fn other_failures_still_send_the_dashboard_to_the_browser() {
+        let shown = not_made(wry::Error::MessageSender);
+        assert_eq!(shown, Err("Failed to send the message".to_string()));
+        assert!(!quit_waiting());
+    }
+
     #[test]
     fn only_http_addresses_go_to_the_browser() {
         assert!(is_web_address("https://versyx.digital/vigil/"));
         assert!(is_web_address("http://example.com"));
+        assert!(is_web_address("HTTPS://Example.com/"));
         assert!(!is_web_address("about:blank"));
         assert!(!is_web_address("file:///C:/Windows"));
     }

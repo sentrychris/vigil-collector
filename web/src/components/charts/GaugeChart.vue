@@ -227,7 +227,7 @@ const gradId = computed(() => `gauge-grad-${props.id}`);
   margin: 0 auto;
   color: #0f172a;
   /* Container query so gauge text scales sensibly when used in compact
-     contexts (3-up inside a col-lg-4 panel) vs full-size standalone. */
+     contexts (3 or 4 up inside a col-lg-6 panel) vs full-size standalone. */
   container-type: inline-size;
 }
 .gauge-svg {

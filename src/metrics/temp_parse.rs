@@ -277,7 +277,7 @@ pub mod lhm {
 /// The ACPI thermal zones Windows exposes through the "Thermal Zone
 /// Information" performance counters. On many desktops a zone is a fixed
 /// placeholder (27.85 °C is common), so a zone only counts once its value
-/// has moved since the collector started.
+/// has moved since the CPU temperature thread started.
 #[derive(Default)]
 pub struct ThermalZones {
     zones: HashMap<String, Zone>,

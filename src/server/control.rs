@@ -1,30 +1,37 @@
 //! What Settings changes, and the control API that lets a page do it.
 //!
 //! ``Panel`` is Settings' own way in: what Vigil is doing, and the means
-//! to change it. The Settings window (``settings/``) calls it directly.
-//! The Settings page of the web dashboard, shown in the full dashboard's
-//! window, reaches the same ``Panel`` through the API below, so the two
-//! check and save everything alike.
+//! to change it. The Settings window (``settings/``) calls it directly,
+//! and the full dashboard's window opens that same window when its gear
+//! is pressed. The web dashboard's Settings page reaches the same
+//! ``Panel`` through the API below, so the two check and save everything
+//! alike. The gear leads to that page when the dashboard has the control
+//! API but isn't inside a window that can open Settings: in development,
+//! with ``VIGIL_CONTROL_PORT`` and ``VIGIL_CONTROL_TOKEN`` set (see
+//! "Development" in the README).
 //!
-//! The API is served only by the window's private listener (``127.0.0.1``, a
-//! port of its own), never by the public server, so nothing on the
+//! The API is served only by the private listener (``127.0.0.1``, a port
+//! of its own): the full dashboard window's, or the one those two
+//! variables ask for. Never by the public server, so nothing on the
 //! network can reach it whatever address Vigil listens on. On top of that
 //! every request to the private listener, the dashboard's files included,
 //! passes ``guard``:
 //!
 //! - the ``Host`` header must name this listener, which stops a web page
 //!   on another site from reaching it through a DNS name it controls;
-//! - the caller must hold the token made for this run. The window gets it
-//!   in its first address (``/control/session?token=...``), which swaps it
-//!   for a cookie the page's scripts can't read and other sites' requests
-//!   don't carry (``HttpOnly``, ``SameSite=Strict``);
+//! - the caller must hold the token made for this run. The full
+//!   dashboard's window gets it in its first address
+//!   (``/control/session?token=...``), which swaps it for a cookie the
+//!   page's scripts can't read and other sites' requests don't carry
+//!   (``HttpOnly``, ``SameSite=Strict``). In development the dev server
+//!   sends it as an ``Authorization: Bearer`` header;
 //! - a request that changes something and arrives with the cookie must
 //!   also come from a page this listener served.
 //!
 //! | | |
 //! |---|---|
 //! | ``GET /control/status`` | version, whether the server is up and where, connections, file locations |
-//! | ``GET /control/settings`` | the settings file |
+//! | ``GET /control/settings`` | the settings file (the defaults if it is missing or doesn't parse) |
 //! | ``PUT /control/settings`` | change some settings (a JSON object of the keys to change) and apply them |
 //! | ``POST /control/server/{start,stop,restart}`` | the public server |
 //! | ``GET /control/logs?after=N`` | log lines newer than line ``N`` |
@@ -119,7 +126,9 @@ impl Panel {
         }
     }
 
-    /// Sends ``command`` to the supervisor and waits for its answer.
+    /// Sends ``command`` to the supervisor and waits for its answer. Once
+    /// the supervisor takes no more commands, because Vigil is shutting
+    /// down, the answer is that it is.
     async fn ask(&self, command: impl FnOnce(Reply) -> Command) -> Result<(), String> {
         let (reply, answer) = oneshot::channel();
         self.commands
@@ -131,9 +140,13 @@ impl Panel {
     }
 
     /// Changes the settings named in ``changes`` (a JSON object of the
-    /// keys to change). They are applied first, so a port that can't be
-    /// used is reported and nothing is saved; the file is written once
-    /// the running server has taken them.
+    /// keys to change), laid over the settings file as it is now. They are
+    /// checked, then handed to the supervisor to apply, and the file is
+    /// written only once it has taken them. So while the server runs, a
+    /// new address or port it can't move to is reported and nothing is
+    /// saved. While it is stopped the supervisor only checks that the
+    /// address means something, and a port that is taken shows at the
+    /// next start.
     pub async fn change(&self, changes: &serde_json::Value) -> Result<Changed, Refusal> {
         let new = config::read_settings()
             .merged(changes)
@@ -206,7 +219,8 @@ impl Panel {
 
 #[derive(Clone)]
 pub struct Control {
-    /// The secret for this run. Only the desktop window is given it.
+    /// The secret for this run. Only the full dashboard's window is given
+    /// it (or, in development, whoever set ``VIGIL_CONTROL_TOKEN``).
     pub token: Arc<str>,
     /// The private listener's port, for checking ``Host`` and ``Origin``.
     pub port: u16,
@@ -258,7 +272,8 @@ fn session_cookie(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Lets a request through to the private listener only when it comes
-/// from the desktop window (see the module docs).
+/// from the full dashboard's window, or a caller holding the token (see
+/// the module docs).
 pub async fn guard(State(control): State<Control>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     if !control.host_allowed(headers) {
@@ -273,7 +288,8 @@ pub async fn guard(State(control): State<Control>, request: Request, next: Next)
     if !(by_header || by_cookie) {
         return refuse(
             StatusCode::UNAUTHORIZED,
-            "This page belongs to the Vigil window. Open Vigil from its tray icon.",
+            "This page belongs to Vigil's full dashboard window. Open it from \
+             the Full dashboard item in Vigil's tray menu.",
         );
     }
     // A cookie travels with any request the browser makes, so a request
@@ -324,8 +340,9 @@ struct SessionQuery {
     next: Option<String>,
 }
 
-/// Swaps the token in the window's first address for the session cookie
-/// and sends the window on to the dashboard or the Settings page.
+/// Swaps the token in the full dashboard window's first address for the
+/// session cookie and sends the window on to the dashboard, or to the
+/// Settings page with ``next=settings``.
 async fn session(State(control): State<Control>, Query(query): Query<SessionQuery>) -> Response {
     if !control.token_matches(&query.token) {
         return refuse(StatusCode::UNAUTHORIZED, "That link has expired.");
@@ -381,8 +398,10 @@ async fn status(State(control): State<Control>) -> Response {
     json_response(&control.panel.status())
 }
 
+/// The settings file as it is now, read off the runtime thread and
+/// without writing anything (see ``config::peek_settings``).
 async fn settings() -> Response {
-    json_response(&config::read_settings())
+    json_response(&config::peek_settings_off_thread().await)
 }
 
 /// The settings as they are after a change, and where things stand.

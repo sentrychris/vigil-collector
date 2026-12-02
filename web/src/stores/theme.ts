@@ -22,8 +22,9 @@ export const useThemeStore = defineStore("theme", {
     },
     toggle() {
       this.set(this.theme === "light" ? "dark" : "light");
-      // In the Vigil window the compact window keeps the same theme (see
-      // src/compact/ in the collector). In a browser this does nothing.
+      // In the full dashboard's window, the compact window keeps the same
+      // theme (see src/compact/ in the collector). In a browser this does
+      // nothing.
       useWindowFrame().ask(this.theme === "light" ? "theme:light" : "theme:dark");
     },
     /** Changes to the light theme or the dark one. */

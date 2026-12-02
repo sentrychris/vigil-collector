@@ -40,9 +40,10 @@ impl Usage {
 /// Mirrors psutil's exact arithmetic on Unix:
 ///
 /// - ``total = f_blocks * f_frsize``
-/// - ``used  = (f_blocks - f_bfree) * f_frsize`` (counts reserved-for-root
-///   blocks as USED — the inverse of what sysinfo computes via
-///   ``total - available``)
+/// - ``used  = (f_blocks - f_bfree) * f_frsize`` (the reserved-for-root
+///   blocks are in ``f_bfree``, so they count as neither used nor free,
+///   and ``used + free`` falls short of ``total`` by them; sysinfo's
+///   ``total - available`` counts them as used)
 /// - ``free  = f_bavail * f_frsize``
 ///
 /// Matching psutil here is what keeps the dashboard's "10.8% used" number
@@ -79,7 +80,8 @@ fn fs_usage(path: &Path) -> Option<Usage> {
 ///   role ``f_bavail`` plays on Unix)
 ///
 /// Called every tick: sysinfo only refreshes its own stored usage when the
-/// disk list is re-scanned, which the sampler does once a minute.
+/// disk list is re-scanned, which the sampler does every 60 ticks (once a
+/// minute at the default 1 s tick).
 #[cfg(windows)]
 fn fs_usage(path: &Path) -> Option<Usage> {
     use std::os::windows::ffi::OsStrExt;
@@ -277,7 +279,8 @@ fn nodev_filesystems() -> std::collections::HashSet<String> {
     set
 }
 
-/// Cumulative disk counters since boot, summed over whole disks.
+/// Cumulative disk counters since boot: one device's own (a partition or
+/// volume), or the sum over the whole disks.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct IoCounters {
     read_bytes: u64,
@@ -486,8 +489,9 @@ fn read_io_counters() -> Option<IoCounters> {
     any.then_some(c)
 }
 
-/// The counters of the volume mounted at a drive root (``C:\``), which
-/// is how Windows mounts everything sysinfo lists.
+/// The counters of the volume mounted at a drive root (``C:\``). A volume
+/// sysinfo lists at a folder mount instead has no letter to open it by,
+/// and so no counters.
 #[cfg(windows)]
 fn volume_io_counters(mountpoint: &str) -> Option<IoCounters> {
     disk_performance(&volume_device(mountpoint)?)

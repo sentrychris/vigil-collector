@@ -1,6 +1,6 @@
 //! Turns the collector's readings into what the compact window shows: the
-//! wording of every figure, the rows of its two lists, and the minute of
-//! history its sparklines draw.
+//! wording of every figure, the rows of its two lists, and the history
+//! its sparklines draw.
 //!
 //! The wording follows web/src/components/compact/ line for line, so the
 //! native window and the web dashboard say the same thing in the same
@@ -73,7 +73,8 @@ impl Series {
     }
 }
 
-/// The last minute of readings, oldest first.
+/// The last ``HISTORY`` readings, oldest first: a minute at the usual one
+/// a second.
 #[derive(Default)]
 pub struct History {
     cpu: Vec<f64>,

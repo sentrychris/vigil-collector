@@ -1,8 +1,8 @@
 <script setup lang="ts">
 /**
- * The dashboard as the Vigil window shows it at its usual, small size: one
- * tight column made to be read at a glance and to fit without scrolling.
- * See useCompactLayout for when it is shown.
+ * The dashboard as the full dashboard's window shows it when made narrow:
+ * one tight column made to be read at a glance and to fit without
+ * scrolling. See useCompactLayout for when it is shown.
  */
 import { computed } from "vue";
 import { useSystemStore } from "@/stores/system";

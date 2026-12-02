@@ -96,7 +96,7 @@ pub fn show(panel: &Panel, runtime: &tokio::runtime::Handle) -> Result<(), Strin
         runtime,
         config::window_look(),
         config::window_place(WindowKind::Settings),
-        config::read_settings(),
+        config::peek_settings(),
     )?;
     Ok(())
 }
@@ -182,7 +182,9 @@ pub fn theme_changed(dark: bool) {
     }
 }
 
-/// Closes the window, if it is open, and remembers where it was.
+/// Closes the window, if it is open, and remembers where it was. With it
+/// closed already this does nothing, so it is safe to call again: the
+/// tray closes it as the session ends and once more on the way out.
 pub fn close() {
     if let Some(place) = shut() {
         config::remember_window_place(WindowKind::Settings, place);
@@ -578,6 +580,9 @@ mod tests {
         assert!(open().is_none());
         // SAFETY: a query about a handle, which may be stale.
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        // Closing it again, as on the way out after the session has
+        // ended, does nothing.
+        assert!(shut().is_none());
         let _ = stop.send(());
         collector.join().expect("the runtime's thread ends");
     }

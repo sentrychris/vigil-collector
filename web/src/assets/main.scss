@@ -63,9 +63,10 @@ body::before {
   flex-grow: 1;
 }
 
-/* The Vigil window: the navbar is the window's title bar, so it stays put
-   and the page scrolls beneath it. That starts the scrollbar below the
-   bar, which then reaches the window's corner with its close button. */
+/* The full dashboard's window: the navbar is the window's title bar, so it
+   stays put and the page scrolls beneath it. That starts the scrollbar
+   below the bar, which then reaches the window's corner with its close
+   button. */
 html.vigil-window,
 html.vigil-window body {
   overflow: hidden;
@@ -82,8 +83,8 @@ html.vigil-window .app-body {
   outline: none;
 }
 
-/* The window at its usual small size (see useCompactLayout): the compact
-   dashboard fills it edge to edge, with nothing under it. */
+/* The window made narrow (see useCompactLayout): the compact dashboard
+   fills it edge to edge, with nothing under it. */
 html.vigil-compact .site-footer {
   display: none;
 }
@@ -148,24 +149,6 @@ p {
 
 .cursor-pointer {
   cursor: pointer;
-
-  .indicators {
-    svg {
-      color: lighten($color: #000000, $amount: 75);
-
-      &.active {
-        color: #000000;
-      }
-    }
-  }
-
-  &:hover {
-    .indicators {
-      svg {
-        color: #000000;
-      }
-    }
-  }
 }
 
 h1.header {
@@ -195,8 +178,10 @@ h2.header {
 
    --fs-micro    10px  — chips, badges, eyebrows, technical labels
    --fs-caption  12px  — URLs, mono data rows, secondary labels
-   --fs-body     14px  — primary body text, list-item names
-   --fs-heading  16px  — section / stat card titles
+   --fs-body     14px  — primary body text, list-item names, section and
+                         stat card titles
+   --fs-heading  16px  — the navbar's title, the platform's name, service
+                         latencies
    --fs-display 24px  — large metric values
    --fs-hero    30px  — primary "instrument" numbers
    ───────────────────────────────────────────────────────────────────────── */
@@ -209,8 +194,8 @@ h2.header {
   --fs-hero:    1.875rem;
 }
 
-/* SOC dashboard utility class — applies a tight Orbitron number rendering
-   style for primary metrics that should feel "instrument cluster" technical. */
+/* SOC dashboard utility class: tabular Montserrat (or Exo 2) figures for
+   primary metrics that should feel "instrument cluster" technical. */
 .metric-num {
   font-family: "Montserrat", "Exo 2", monospace;
   font-feature-settings: "tnum";
@@ -310,7 +295,8 @@ svg.d3-svg {
   background: var(--surface);
 }
 
-/* we will explain what these classes do next! */
+/* The dashboard fades in once it has data (<Transition name="fade"> in
+   DashboardView). */
 .fade-enter-active,
 .fade-leave-active {
   transition: opacity 1s ease-out;

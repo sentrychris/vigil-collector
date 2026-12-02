@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 
-/** Loads the store afresh, inside the Vigil window or in a browser. */
+/** Loads the store afresh, inside the full dashboard's window or in a
+ *  browser. */
 async function store(framed: boolean) {
   vi.resetModules();
   const postMessage = vi.fn();
@@ -30,7 +31,7 @@ describe("theme store", () => {
     expect(document.body.dataset.theme).toBe("light");
   });
 
-  it("tells the Vigil window when it is toggled", async () => {
+  it("tells the window when it is toggled", async () => {
     const { theme, postMessage } = await store(true);
 
     theme.toggle();

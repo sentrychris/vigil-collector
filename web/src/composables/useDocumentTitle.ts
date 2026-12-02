@@ -6,8 +6,8 @@
  * change) and appends a consistent app suffix so callers don't have
  * to repeat it.
  *
- *   useDocumentTitle("Fleet overview");          // → "Fleet overview | Vigil"
- *   useDocumentTitle(() => host.value?.name);    // tracks reactive deps
+ *   useDocumentTitle("Host Overview");           // → "Host Overview | Vigil"
+ *   useDocumentTitle(() => section.value);       // tracks reactive deps
  */
 import { toValue, watchEffect } from "vue";
 import type { MaybeRefOrGetter } from "vue";

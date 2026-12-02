@@ -1,19 +1,72 @@
 import type { SystemResponse, RealtimeSystemResponse } from "@/interfaces/SystemResponse";
-import type { ConnectionTypes } from "@/interfaces/types/ConnectionTypes";
+import type {
+  ConnectionStatus,
+  ConnectionTypes,
+} from "@/interfaces/types/ConnectionTypes";
 import type { ProcessInformation } from "@/interfaces/SystemInformation";
 import type { ProcessMetric } from "@/interfaces/types/SystemTypes";
+import { markRaw } from "vue";
 import { defineStore } from "pinia";
 import { useLoadingStore } from "./loading";
 import { config } from "@/config";
 import { diskThroughput, shownDisks } from "@/utilities/hardware";
 
-/** How many readings the compact window's sparklines keep: a minute's
+/** How many readings the compact layout's sparklines keep: a minute's
  *  worth at the collector's usual one a second. */
 export const HISTORY_LENGTH = 60;
+
+/** How long the live feed waits before it is tried again, after it failed
+ *  or was lost. Each failed try doubles the wait, up to the longest, and
+ *  the first frame that arrives brings it back to the shortest. */
+export const RETRY_FIRST_MS = 1_000;
+export const RETRY_LONGEST_MS = 30_000;
+
+/** The live feed is taken as lost when no frame has come for this many
+ *  times the longest of the latest gaps between its frames, and never
+ *  sooner than ``QUIET_SHORTEST_MS`` (also how long its first frame may
+ *  take). A machine that sleeps, is switched off or loses its network
+ *  ends the feed without a word, and a browser may not see the socket
+ *  close for several minutes. */
+export const QUIET_GAPS = 3;
+export const QUIET_SHORTEST_MS = 10_000;
+
+/** How many of the latest gaps between frames are weighed. */
+const GAPS_WEIGHED = 3;
 
 function remember(series: number[], value: number) {
   series.push(Number.isFinite(value) ? value : 0);
   if (series.length > HISTORY_LENGTH) series.splice(0, series.length - HISTORY_LENGTH);
+}
+
+/** While the dashboard has had no data yet, says on the loading overlay
+ *  how far it has got (and takes down an error shown before). */
+function progress(message: string) {
+  const loader = useLoadingStore();
+  if (loader.loaded) return;
+  loader.toggle(false);
+  loader.setMessage(message);
+}
+
+/** While the dashboard has had no data yet, says on the loading overlay
+ *  that /system couldn't be read. */
+function unreachable() {
+  const loader = useLoadingStore();
+  if (!loader.loaded) loader.setError("Unable to reach the system monitor. Trying again...");
+}
+
+/** Asks the collector for the one-time id that opens the live feed
+ *  (POST /worker). Throws if there is no such answer. */
+async function newWorker(): Promise<string> {
+  const response = await fetch(config.api.urls.worker, {
+    method: "POST",
+    body: JSON.stringify({ connection: "monitor" }),
+  });
+  if (!response.ok) throw new Error(`POST /worker answered ${response.status}`);
+  const worker = await response.json();
+  if (typeof worker?.id !== "string" || worker.id === "") {
+    throw new Error("POST /worker gave no worker id");
+  }
+  return worker.id;
 }
 
 export const useSystemStore = defineStore("system", {
@@ -67,122 +120,274 @@ export const useSystemStore = defineStore("system", {
       rx: [] as number[],
       tx: [] as number[],
     },
+    // The live feed's socket, while there is one.
     connection: <WebSocket | null>null,
+    // The mode chosen with the navbar's switch: "websocket" (live) or
+    // "http" (static). Kept in the browser, so the page opens in it again.
     connectionType: <ConnectionTypes | null>null,
+    // Frames are arriving over the live feed.
     live: false,
-    connected: false,
-    poll: <any>null,
+    // The collector couldn't be reached on the last try: the live feed
+    // failed or was lost and no frame has come since, or (static) the last
+    // read of /system failed.
+    failed: false,
+    // ``connect`` has started the current mode and ``stop`` hasn't ended it.
+    running: false,
+    // Static mode's timer for reading /system again.
+    poll: <ReturnType<typeof setInterval> | null>null,
+    // The live feed's next try, while it waits for it.
+    retry: <ReturnType<typeof setTimeout> | null>null,
+    retryDelay: RETRY_FIRST_MS,
+    // The live feed's wait for its next frame: when it runs out, the
+    // feed is taken as lost.
+    overdue: <ReturnType<typeof setTimeout> | null>null,
+    // The latest gaps between the feed's frames, in ms, newest last: how
+    // often the collector sends one, which the page isn't told.
+    frameGaps: [] as number[],
+    // Counts every start and stop, so that an answer arriving for an
+    // earlier try, from before the mode was changed, is dropped.
+    attempt: 0,
   }),
+  getters: {
+    /** What the navbar's chip shows. */
+    status: (state): ConnectionStatus => {
+      if (state.connectionType === "http") return state.failed ? "offline" : "static";
+      if (state.live) return "live";
+      return state.failed ? "reconnecting" : "connecting";
+    },
+  },
   actions: {
-    async connect({
-      websocket = false,
-      refresh = false,
-    }: {
-      websocket: boolean;
-      refresh?: boolean;
-    }) {
-      this.connectionType = websocket ? "websocket" : "http";
-      if (!this.connected) {
-        const loader = useLoadingStore();
-
-        if (!refresh) {
-          loader.toggle(false);
-          loader.setMessage("Connecting to system monitor...");
-        }
-
-        this.http.get<SystemResponse>("system")
-          .then((response) => {
-            const { data } = response;
-            this.staticUpdate(data);
-            this.connected = true;
-            if (websocket) {
-              this.stopPollingApi();
-              this.websocket();
-            } else {
-              // Static mode re-reads /system on a timer.
-              this.startPollingApi(config.services.pollInterval);
-              if (!refresh) loader.toggle(true);
-            }
-          })
-          .catch(() => {
-            if (!refresh) {
-              loader.setError("An unexpected error has occurred");
-            }
-          });
+    /**
+     * Starts the dashboard's data in the mode given, unless it is already
+     * running in that mode (the dashboard asks each time it is shown).
+     *
+     * Live: reads /system, then opens the WebSocket feed (POST /worker,
+     * then /connect?id=), and does all of that again after a wait whenever
+     * the feed fails, is lost or goes quiet. Static: reads /system now and again every
+     * ``config.services.pollInterval``.
+     */
+    connect({ websocket }: { websocket: boolean }) {
+      const type: ConnectionTypes = websocket ? "websocket" : "http";
+      if (this.running && this.connectionType === type) return;
+      this.stop();
+      this.connectionType = type;
+      this.running = true;
+      if (websocket) {
+        void this.tryLive(this.attempt);
+      } else {
+        this.startPollingApi(config.services.pollInterval);
       }
     },
-    async websocket() {
-      const loader = useLoadingStore();
-      loader.setMessage("Opening websocket connection...");
-
-      const response = await fetch(config.api.urls.worker, {
-        method: "POST",
-        body: JSON.stringify({ connection: "monitor" }),
-      });
-
-      const worker = await response.json();
-
-      const url = `${config.api.urls.websocket}?id=${worker.id}`;
-
-      this.connection = this.connection ?? new WebSocket(url);
-
-      this.connection.onopen = () => {
-        loader.setMessage("Websocket connected, loading dashboard...");
-        setTimeout(() => {
-          loader.toggle(true);
-          this.live = true;
-        }, 1000);
-      };
-      this.connection.onerror = () => {
-        loader.toggle(false);
-        loader.setMessage("Error! Unable to connect to websocket...");
-      };
-      this.connection.onmessage = (response) => {
-        try {
-          const data = JSON.parse(response.data) as RealtimeSystemResponse;
-          this.liveUpdate(data);
-        } catch (error) {
-          console.log({ error });
-        }
-      };
-      this.connection.onclose = () => {
-        this.live = false;
-        this.connection = null;
-        console.log("websocket connection closed");
-      };
+    /** Switches between live and static. */
+    toggle() {
+      this.connect({ websocket: this.connectionType !== "websocket" });
     },
-    async startPollingApi(interval: number = 30000) {
-      if (!this.poll) {
-        this.poll = setInterval(() => {
-          this.refresh(false);
-        }, interval);
+    /**
+     * Stops whichever mode is running: static mode's timer, the live feed
+     * and any try at opening it again. Nothing more is asked of the
+     * collector until ``connect`` is called.
+     */
+    stop() {
+      this.attempt++;
+      this.running = false;
+      this.stopPollingApi();
+      if (this.retry !== null) clearTimeout(this.retry);
+      this.retry = null;
+      this.retryDelay = RETRY_FIRST_MS;
+      this.closeSocket();
+      this.feedEnded();
+      this.frameGaps = [];
+      this.failed = false;
+    },
+    /** Static mode: reads /system now, and again every ``interval``. */
+    startPollingApi(interval: number = config.services.pollInterval) {
+      const attempt = this.attempt;
+      void this.readStatic(attempt);
+      if (this.poll === null) {
+        this.poll = setInterval(() => void this.readStatic(attempt), interval);
       }
     },
-    async stopPollingApi() {
-      if (this.poll) {
-        clearInterval(this.poll);
-      }
+    stopPollingApi() {
+      if (this.poll !== null) clearInterval(this.poll);
       this.poll = null;
     },
-    async toggle() {
-      const type = this.connectionType === "websocket" ? "http" : "websocket";
-
-      this.setConnectionType(type);
-      this.refresh(this.connectionType === "websocket");
-    },
-    async refresh(websocket: boolean) {
-      if (this.connection instanceof WebSocket) {
-        this.connection.close();
+    /** Reads /system. Null if it couldn't be read. */
+    async readSystem(): Promise<SystemResponse | null> {
+      try {
+        const { data } = await this.http.get<SystemResponse>("system");
+        return data;
+      } catch {
+        return null;
       }
-
-      this.connected = false;
-      this.connect({ websocket, refresh: true });
     },
-    async reconnect() {
-      if (this.connection instanceof WebSocket) {
-        this.connection.close();
-        this.connect({ websocket: true });
+    /** One read of /system in static mode. */
+    async readStatic(attempt: number) {
+      const loader = useLoadingStore();
+      if (!loader.loaded && !loader.error) loader.setMessage("Connecting to system monitor...");
+      const data = await this.readSystem();
+      if (attempt !== this.attempt) return;
+      this.failed = data === null;
+      if (data === null) return unreachable();
+      this.staticUpdate(data);
+      loader.toggle(true);
+    },
+    /** One try at the live feed: /system, then a worker id, then the socket. */
+    async tryLive(attempt: number) {
+      const loader = useLoadingStore();
+      if (!loader.loaded && !loader.error) loader.setMessage("Connecting to system monitor...");
+      const data = await this.readSystem();
+      if (attempt !== this.attempt) return;
+      if (data === null) {
+        unreachable();
+        return this.retryLive();
       }
+      this.staticUpdate(data);
+
+      progress("Opening websocket connection...");
+      let id: string;
+      try {
+        id = await newWorker();
+      } catch (error) {
+        if (attempt !== this.attempt) return;
+        console.log({ error });
+        // The snapshot just read is shown while the feed is tried again.
+        loader.toggle(true);
+        return this.retryLive();
+      }
+      if (attempt !== this.attempt) return;
+      this.openSocket(id);
+    },
+    /** Opens the live feed with the worker id given and follows it. */
+    openSocket(id: string) {
+      const loader = useLoadingStore();
+      let socket: WebSocket;
+      try {
+        socket = markRaw(new WebSocket(`${config.api.urls.websocket}?id=${id}`));
+      } catch (error) {
+        console.log({ error });
+        loader.toggle(true);
+        return this.retryLive();
+      }
+      this.connection = socket;
+      // When this socket's last frame came, once one has.
+      let lastFrame: number | null = null;
+
+      socket.onopen = () => {
+        progress("Websocket connected, loading dashboard...");
+        // The collector sends its first frame as soon as the feed opens.
+        this.watchFeed(socket, QUIET_SHORTEST_MS, false);
+      };
+      socket.onmessage = (event) => {
+        // Any frame, even one that can't be read, shows the link works.
+        lastFrame = this.frameCame(socket, lastFrame);
+        let data: RealtimeSystemResponse;
+        try {
+          data = JSON.parse(event.data) as RealtimeSystemResponse;
+        } catch (error) {
+          console.log({ error });
+          return;
+        }
+        this.liveUpdate(data);
+        if (!this.live) {
+          this.live = true;
+          this.failed = false;
+          // Working again: the next loss starts over with the shortest wait.
+          this.retryDelay = RETRY_FIRST_MS;
+          loader.toggle(true);
+        }
+      };
+      // A socket that fails (refused, or turned away at the connection
+      // limit) is closed too, so the close is where both are handled.
+      socket.onclose = () => {
+        if (this.connection !== socket) return;
+        this.connection = null;
+        console.log("websocket connection closed");
+        // The /system snapshot is shown until frames arrive again.
+        loader.toggle(true);
+        this.retryLive();
+      };
+    },
+    /**
+     * A frame came over ``socket``, the one before it at ``previous``
+     * (null for its first). Notes the gap between them and waits for the
+     * next frame as long as the latest gaps say is enough. Gives the time
+     * this one came.
+     */
+    frameCame(socket: WebSocket, previous: number | null): number {
+      const now = Date.now();
+      if (previous !== null) {
+        this.frameGaps.push(Math.max(0, now - previous));
+        if (this.frameGaps.length > GAPS_WEIGHED) this.frameGaps.shift();
+      }
+      this.unwatchFeed();
+      // How often frames come isn't known until two have (the collector
+      // may send one a second or one an hour), so until then nothing is
+      // waited for.
+      if (this.frameGaps.length === 0) return now;
+      const wait = Math.max(QUIET_SHORTEST_MS, QUIET_GAPS * Math.max(...this.frameGaps));
+      // A socket's first frame waits on gaps an earlier socket saw.
+      this.watchFeed(socket, wait, previous === null);
+      return now;
+    },
+    /**
+     * Takes the live feed over ``socket`` as lost if no frame comes within
+     * ``wait``: it is closed and tried again. ``borrowed``: the wait came
+     * from an earlier socket's gaps, which a longer push interval set
+     * since may have outdated, so they are forgotten if it runs out.
+     */
+    watchFeed(socket: WebSocket, wait: number, borrowed: boolean) {
+      this.unwatchFeed();
+      this.overdue = setTimeout(() => {
+        this.overdue = null;
+        if (this.connection !== socket) return;
+        if (borrowed) this.frameGaps = [];
+        console.log("websocket feed went quiet");
+        this.closeSocket();
+        // As after a close: the /system snapshot is shown meanwhile.
+        useLoadingStore().toggle(true);
+        this.retryLive();
+      }, wait);
+    },
+    /** Stops waiting for the live feed's next frame. */
+    unwatchFeed() {
+      if (this.overdue !== null) clearTimeout(this.overdue);
+      this.overdue = null;
+    },
+    /**
+     * The live feed failed or was lost: it is tried again after a wait
+     * that doubles each time, up to ``RETRY_LONGEST_MS``. Each try reads
+     * /system first, so the cards show its newer answers meanwhile.
+     */
+    retryLive() {
+      this.feedEnded();
+      this.failed = true;
+      if (this.retry !== null) clearTimeout(this.retry);
+      const delay = this.retryDelay;
+      this.retryDelay = Math.min(delay * 2, RETRY_LONGEST_MS);
+      const attempt = this.attempt;
+      this.retry = setTimeout(() => {
+        this.retry = null;
+        void this.tryLive(attempt);
+      }, delay);
+    },
+    /** The live feed has stopped giving readings. */
+    feedEnded() {
+      this.unwatchFeed();
+      this.live = false;
+      // The uptime is shown from the feed when it has one, else from
+      // /system: the feed's last word mustn't hide /system's newer ones.
+      this.realtime.uptime = null;
+    },
+    /** Closes the live feed's socket, with nothing to follow from it. */
+    closeSocket() {
+      const socket = this.connection;
+      this.connection = null;
+      if (socket === null) return;
+      socket.onopen = null;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      socket.close();
     },
     staticUpdate(data: SystemResponse) {
       this.$patch({ data });

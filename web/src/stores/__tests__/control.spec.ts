@@ -23,7 +23,7 @@ describe("Control Store", () => {
     vi.unstubAllGlobals();
   });
 
-  it("finds the control API in the Vigil window", async () => {
+  it("finds the control API where there is one", async () => {
     fetchMock.mockReturnValueOnce(answer(200, status));
     const control = useControlStore();
 

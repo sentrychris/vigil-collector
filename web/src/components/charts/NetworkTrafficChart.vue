@@ -288,7 +288,7 @@ onUnmounted(teardown);
         class="net-readout-row"
         :style="{ color: RX_TONE.primary, textShadow: `0 0 14px ${RX_TONE.glow}` }"
       >
-        <i class="fa-solid fa-arrow-down" aria-hidden="true"></i>
+        <font-awesome-icon icon="fa-solid fa-arrow-down" class="arrow" aria-hidden="true" />
         <span class="label">IN</span>
         <span class="value">{{ fmtRx.value }}</span>
         <span class="unit">{{ fmtRx.unit }}</span>
@@ -297,7 +297,7 @@ onUnmounted(teardown);
         class="net-readout-row"
         :style="{ color: TX_TONE.primary, textShadow: `0 0 14px ${TX_TONE.glow}` }"
       >
-        <i class="fa-solid fa-arrow-up" aria-hidden="true"></i>
+        <font-awesome-icon icon="fa-solid fa-arrow-up" class="arrow" aria-hidden="true" />
         <span class="label">OUT</span>
         <span class="value">{{ fmtTx.value }}</span>
         <span class="unit">{{ fmtTx.unit }}</span>
@@ -345,7 +345,7 @@ onUnmounted(teardown);
   gap: 0.45rem;
   font-size: 1.1rem;
 }
-.net-readout-row i {
+.net-readout-row .arrow {
   font-size: 0.75rem;
   align-self: center;
 }

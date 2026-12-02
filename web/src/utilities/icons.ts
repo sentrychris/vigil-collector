@@ -1,18 +1,10 @@
 import { library } from "@fortawesome/fontawesome-svg-core";
 import type { IconDefinition } from "@fortawesome/fontawesome-svg-core";
 
-// Two subsets are pulled in: the bulk of the app uses the solid set,
-// and a small number of icons (currently just bookmark) need the
-// regular outline pair so we can render filled vs unfilled states.
-// Aliased on import so the solid + regular versions of the same glyph
-// don't collide in scope. The cast on `library.add()` below pins the
-// regular icon to the core's IconDefinition type — the two subset
-// packages export structurally-identical but nominally-distinct
-// IconDefinitions, which trips library.add()'s variadic typing.
-import {
-  faBookmark as farBookmark,
-} from "@fortawesome/free-regular-svg-icons";
-
+// The icons the app draws with <font-awesome-icon icon="fa-solid fa-…">,
+// all from the solid set. An icon has to be added here to be drawn: the
+// app uses the SVG core without ``dom.watch()``, so a plain
+// <i class="fa-solid …"> tag is never turned into one.
 import {
   faArrowDown,
   faArrowCircleDown,
@@ -184,7 +176,3 @@ const faGpuCard = {
   ],
 } as unknown as IconDefinition;
 library.add(faGpuCard);
-
-// Regular (outline) — paired with their solid counterparts above.
-// Used by toggle UIs that need a filled/unfilled distinction.
-library.add(farBookmark as IconDefinition);

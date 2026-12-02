@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::config::{Probe, Settings};
+use crate::config::{Probe, Settings, is_web_address};
 use crate::supervisor::Status;
 
 /// The names for "this computer only"; the first is the default.
@@ -147,11 +147,6 @@ pub fn connections(limit_text: &str, interval_text: &str, saved: &Settings) -> F
     }
 }
 
-fn web_address(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
-}
-
 /// ``rows`` are the checks as typed: a name and an address each.
 pub fn checks(rows: &[(String, String)], timeout_text: &str, saved: &Settings) -> Form {
     let probes: Vec<Probe> = rows
@@ -173,7 +168,7 @@ pub fn checks(rows: &[(String, String)], timeout_text: &str, saved: &Settings) -
     }
     let problem = if probes.iter().any(|probe| probe.name.is_empty()) {
         "Every check needs a name."
-    } else if probes.iter().any(|probe| !web_address(&probe.url)) {
+    } else if probes.iter().any(|probe| !is_web_address(&probe.url)) {
         "Every address must start with http:// or https://."
     } else if !timeout.is_some_and(|timeout| (0.1..=120.0).contains(&timeout)) {
         "The timeout must be between 0.1 and 120 seconds."

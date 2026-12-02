@@ -2,13 +2,13 @@
 //! moved to another address or port without ending the process.
 //!
 //! ``main`` used to be a straight line: bind, serve until told to stop,
-//! exit (and, for a restart, start a new copy of the program). The desktop
-//! window lives in this process, so a restart can no longer be a new one.
+//! exit (and, for a restart, start a new copy of the program). Vigil's
+//! windows live in this process, so a restart can no longer be a new one.
 //! The supervisor owns everything that can change while Vigil runs:
 //!
 //! - the public listener, which is closed and opened again by the tray
 //!   menu and Settings;
-//! - the sampler, which keeps ticking throughout (the window still shows
+//! - the sampler, which keeps ticking throughout (the windows still show
 //!   live data while the public server is stopped);
 //! - the settings that apply live: the connection cap, the tick rate and
 //!   the log level.
@@ -44,7 +44,8 @@ pub enum Command {
     Restart(Option<Reply>),
     /// Use these settings from now on. ``address_set`` and ``port_set``
     /// say that the sender chose that value on purpose, which ends a
-    /// ``--address`` or ``--port`` override for this run.
+    /// ``--address`` or ``--port`` override for this run. A port chosen
+    /// also ends the free-port search (see ``Supervisor::apply``).
     Apply {
         settings: Box<Settings>,
         address_set: bool,
@@ -90,9 +91,11 @@ pub struct Supervisor {
     /// A taken port may be swapped for the next free one (Windows,
     /// double-clicked, until a port is chosen in Settings).
     search: bool,
-    /// Whether the process outlives the server. With a tray icon it does:
-    /// the menu can start it again. Without one, a server that stops by
-    /// itself ends the process so whatever started it can notice.
+    /// Whether the process outlives a server that stops by itself. It does
+    /// when something can start the server again: the tray menu, or
+    /// Settings through the private listener's control API (``main`` says
+    /// so with ``stay_up``). Otherwise such a stop ends the process with
+    /// an error, so whatever started it (systemd, launchd) can notice.
     stays_up: bool,
     sampler: Sampler,
     push_interval_ms: Arc<AtomicU64>,
@@ -197,7 +200,7 @@ impl Supervisor {
     /// Opens the listening socket for the current address and port.
     pub async fn bind(&self) -> anyhow::Result<tokio::net::TcpListener> {
         let (address, port) = self.endpoint();
-        let addr = server::resolve_addr(&address, port)?;
+        let addr = server::resolve_addr(&address, port).await?;
         server::bind(addr, self.search).await
     }
 
@@ -282,9 +285,7 @@ impl Supervisor {
     fn adopt(&mut self, settings: Settings) {
         self.max_ws
             .store(settings.max_ws_connections, Ordering::Release);
-        if let Err(e) = self.sampler.set_interval(settings.ws_push_interval) {
-            tracing::error!("Couldn't start sampling again at the new interval: {e}");
-        }
+        self.sampler.set_interval(settings.ws_push_interval);
         self.push_interval_ms.store(
             self.sampler.interval().as_millis() as u64,
             Ordering::Release,
@@ -296,7 +297,14 @@ impl Supervisor {
     /// Uses ``new`` from now on. If the address or port changes while
     /// serving, the listener moves: a new port is opened before the old
     /// one is closed, so a port that can't be used leaves the server as
-    /// it was and the error comes back to the sender.
+    /// it was and the error comes back to the sender. Nothing changes
+    /// then, not even the overrides or the free-port search.
+    ///
+    /// Free-port search may have moved the server on from the port
+    /// configured (4501 for 4500, say). A port chosen on purpose
+    /// (``port_set``) is the one listened on from then on, even the
+    /// configured one again, and it ends the search. Otherwise the server
+    /// keeps the port it found: a new address alone moves it there.
     async fn apply(
         &mut self,
         new: Settings,
@@ -318,28 +326,38 @@ impl Supervisor {
             self.cli_port.unwrap_or(new.port_number),
         );
 
-        if target != before {
-            if let Err(e) = self.move_to(&target.0, target.1).await {
-                (self.cli_address, self.cli_port) = cli;
-                self.publish();
-                return Err(sentence(&e.to_string()));
-            }
-            if port_set {
-                self.search = false;
-            }
+        // The port to listen on: the one asked for when it was chosen or
+        // its setting changed, else the one in use.
+        let in_use = self.running.as_ref().map(|r| r.addr.port());
+        let port = match in_use {
+            Some(in_use) if !port_set && target.1 == before.1 => in_use,
+            _ => target.1,
+        };
+        let moves = target.0 != before.0 || port != in_use.unwrap_or(before.1);
+        if moves && let Err(e) = self.move_to(&target.0, port).await {
+            (self.cli_address, self.cli_port) = cli;
+            self.publish();
+            return Err(sentence(&e.to_string()));
+        }
+        if port_set {
+            self.search = false;
         }
         self.adopt(new);
         self.publish();
         Ok(())
     }
 
-    /// Moves a running server to ``address:port``. When not serving it
+    /// Moves a running server to ``address:port``, unless it is there
+    /// already (``localhost`` for ``127.0.0.1``, say). When not serving it
     /// only checks that the address means something.
     async fn move_to(&mut self, address: &str, port: u16) -> anyhow::Result<()> {
-        let addr = server::resolve_addr(address, port)?;
+        let addr = server::resolve_addr(address, port).await?;
         let Some(old) = self.running.as_ref().map(|r| r.addr) else {
             return Ok(());
         };
+        if addr == old {
+            return Ok(());
+        }
         if addr.port() != old.port() {
             let listener = server::bind(addr, false).await?;
             self.stop().await;
@@ -365,7 +383,8 @@ impl Supervisor {
 
     /// Handles commands until ``Quit`` or ``signal`` (Ctrl-C, SIGTERM,
     /// sign-out). An error means the server stopped by itself and nothing
-    /// is here to start it again.
+    /// is here to start it again (see ``stays_up``): ``main`` then exits
+    /// with it.
     pub async fn run<S>(
         &mut self,
         commands: &mut UnboundedReceiver<Command>,
@@ -381,6 +400,10 @@ impl Supervisor {
         }
 
         let mut signal = std::pin::pin!(signal);
+        // Whether anything can still send commands. Without a tray or a
+        // private listener nothing ever could: ``main`` has dropped every
+        // sender before the run starts.
+        let mut commands_open = true;
         loop {
             let event = {
                 let ended = async {
@@ -391,18 +414,15 @@ impl Supervisor {
                 };
                 tokio::select! {
                     _ = &mut signal => Event::Signal,
-                    command = commands.recv() => Event::Command(command),
+                    command = commands.recv(), if commands_open => Event::Command(command),
                     result = ended => Event::Ended(result),
                 }
             };
             match event {
                 Event::Signal | Event::Command(Some(Command::Quit)) => return Ok(()),
-                // Nothing can send commands (no tray, no window): only a
-                // signal ends the run.
-                Event::Command(None) => {
-                    signal.await;
-                    return Ok(());
-                }
+                // No more commands: from here a signal ends the run, and so
+                // does the server stopping by itself unless ``stays_up``.
+                Event::Command(None) => commands_open = false,
                 Event::Command(Some(Command::Start(reply))) => {
                     answer(reply, self.start().await);
                 }
@@ -507,10 +527,72 @@ mod tests {
         s
     }
 
+    /// A port another program has taken, held until the listener is
+    /// dropped. It is below the ranges systems hand out for port 0
+    /// (``free_port``), so the ports after it, where a search moves on to,
+    /// aren't ones the other tests are likely to be given meanwhile.
+    fn taken_port() -> (std::net::TcpListener, u16) {
+        use std::hash::{BuildHasher, Hasher};
+        let seed = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        for i in 0..1000 {
+            let port = 20_000 + (seed.wrapping_add(i * 37) % 10_000) as u16;
+            if let Ok(taken) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+                return (taken, port);
+            }
+        }
+        panic!("no port free to take");
+    }
+
+    /// As a double-clicked copy on Windows has it: a taken port moves the
+    /// server on to the next free one.
+    fn searching(port: u16) -> Supervisor {
+        let mut s = Supervisor::new(
+            settings(port),
+            None,
+            None,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        s.stay_up();
+        s
+    }
+
     async fn reachable(port: u16) -> bool {
         tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_ok()
+    }
+
+    /// Where the server listens now.
+    fn listening(s: &Supervisor) -> SocketAddr {
+        s.running.as_ref().expect("serving").addr
+    }
+
+    /// What tells the server that is running now to stop, which is new
+    /// for every start: the same one means the server wasn't restarted.
+    fn this_run(s: &Supervisor) -> Arc<Notify> {
+        s.running.as_ref().expect("serving").shutdown.clone()
+    }
+
+    /// Ends the server task as if it had stopped by itself: the
+    /// supervisor didn't ask for it.
+    fn end_by_itself(s: &Supervisor) {
+        this_run(s).notify_one();
+    }
+
+    /// Runs ``s`` until it returns, or fails the test after a while.
+    async fn run_to_end(
+        s: &mut Supervisor,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            s.run(commands, std::future::pending()),
+        )
+        .await
+        .expect("the run ended")
     }
 
     #[test]
@@ -634,5 +716,127 @@ mod tests {
         assert!(reachable(port).await);
         s.shutdown().await;
         assert!(!reachable(port).await);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_stops_by_itself_ends_a_run_nothing_else_can_end() {
+        // As ``main`` has it with no tray and no private listener (Linux,
+        // macOS, ``--foreground``): not staying up, and no sender left.
+        let port = free_port();
+        let mut s = Supervisor::new(
+            settings(port),
+            None,
+            None,
+            false,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        s.start().await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        drop(tx);
+
+        end_by_itself(&s);
+        let error = run_to_end(&mut s, &mut rx).await.unwrap_err();
+        assert!(error.to_string().contains("stopped by itself"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn with_a_way_to_start_it_again_the_run_outlives_the_server() {
+        let port = free_port();
+        let mut s = supervisor(port);
+        s.start().await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut status = s.status();
+
+        end_by_itself(&s);
+        let quit_once_stopped = async {
+            while status.borrow_and_update().serving {
+                status.changed().await.unwrap();
+            }
+            tx.send(Command::Quit).unwrap();
+        };
+        let (ran, ()) = tokio::join!(run_to_end(&mut s, &mut rx), quit_once_stopped);
+        ran.unwrap();
+        let status = s.status().borrow().clone();
+        assert!(!status.serving);
+        assert!(status.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn choosing_the_configured_port_moves_a_searching_copy_back_to_it() {
+        let (taken, configured) = taken_port();
+        let mut s = searching(configured);
+        s.start().await.unwrap();
+        let moved = listening(&s).port();
+        assert_ne!(moved, configured);
+        assert_eq!(s.status().borrow().port, configured);
+
+        // Still taken: refused, and nothing changes.
+        let error = s
+            .apply(settings(configured), false, true)
+            .await
+            .unwrap_err();
+        assert!(error.contains(&configured.to_string()), "{error}");
+        assert_eq!(listening(&s).port(), moved);
+        assert!(s.search);
+
+        drop(taken);
+        s.apply(settings(configured), false, true).await.unwrap();
+        assert!(reachable(configured).await);
+        assert!(!reachable(moved).await);
+        assert!(!s.search);
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn choosing_the_port_in_use_keeps_the_server_running_there() {
+        let (_taken, configured) = taken_port();
+        let mut s = searching(configured);
+        s.start().await.unwrap();
+        let moved = listening(&s).port();
+        let run = this_run(&s);
+
+        s.apply(settings(moved), false, true).await.unwrap();
+        assert!(Arc::ptr_eq(&this_run(&s), &run));
+        assert!(!s.search);
+        assert_eq!(s.status().borrow().port, moved);
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_address_keeps_the_port_the_search_found() {
+        if std::net::TcpListener::bind("[::1]:0").is_err() {
+            // No IPv6 loopback here to move to.
+            return;
+        }
+        let (_taken, configured) = taken_port();
+        let mut s = searching(configured);
+        s.start().await.unwrap();
+        let moved = listening(&s).port();
+
+        let mut new = settings(configured);
+        new.address = "::1".into();
+        s.apply(new, true, false).await.unwrap();
+        let listening = listening(&s);
+        assert_eq!(listening.port(), moved);
+        assert!(listening.ip().is_ipv6());
+        // No port was chosen, so the search goes on.
+        assert!(s.search);
+        assert_eq!(s.status().borrow().port, configured);
+        s.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_same_address_by_another_name_leaves_the_server_running() {
+        let port = free_port();
+        let mut s = supervisor(port);
+        s.start().await.unwrap();
+        let run = this_run(&s);
+
+        let mut new = settings(port);
+        new.address = "localhost".into();
+        s.apply(new, true, false).await.unwrap();
+        assert!(Arc::ptr_eq(&this_run(&s), &run));
+        assert_eq!(s.status().borrow().address, "localhost");
+        s.stop().await;
     }
 }

@@ -75,12 +75,14 @@ windows-sys = { version = "0.61", features = [
     # (metrics/gpu_windows.rs).
     "Wdk_Graphics_Direct3D",
 ] }
-# LibreHardwareMonitor's sensors, read through its WMI namespace.
+# LibreHardwareMonitor's (or OpenHardwareMonitor's) sensors, read through
+# its WMI namespace.
 wmi = { version = "0.18", default-features = false }
-# The Vigil window: a WebView2 control inside a window the tray thread
-# makes itself (window.rs). WebView2 is part of Windows 11 and comes to
-# Windows 10 through Windows Update, so there is nothing to ship. MinGW
-# builds compile it but leave it out (see the window-on-mingw feature).
+# The full dashboard's window: a WebView2 control inside a window the tray
+# thread makes itself (window.rs). WebView2 is part of Windows 11 and comes
+# to Windows 10 through Windows Update, so there is nothing to ship. MinGW
+# builds compile it but leave that window out (see the window-on-mingw
+# feature).
 wry = { version = "0.57", default-features = false }
 # Vigil's own windows (src/native/): the compact dashboard and Settings,
 # drawn without a browser. Slint lays them out and paints them on the
@@ -108,11 +110,13 @@ fontique = { version = "0.11", features = ["fontconfig-dlopen"] }
 slint-build = "1.18"
 
 [features]
-# MinGW builds (x86_64-pc-windows-gnu) leave the Vigil window out, because
-# there the WebView2 loader can only be linked as WebView2Loader.dll, which
-# would then have to sit beside the .exe for it to start at all. MSVC
-# builds link the loader in and always have the window. This feature puts
-# the window in a MinGW build too, for those happy to ship the DLL.
+# MinGW builds (x86_64-pc-windows-gnu) leave the full dashboard's window
+# out, because there the WebView2 loader can only be linked as
+# WebView2Loader.dll, which would then have to sit beside the .exe for it
+# to start at all; the full dashboard then opens in the browser. MSVC
+# builds link the loader in and always have that window. This feature puts
+# it in a MinGW build too, for those happy to ship the DLL. The Vigil
+# window (the compact one) and Settings are in every Windows build.
 window-on-mingw = []
 
 [profile.release]

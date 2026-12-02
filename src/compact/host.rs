@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::view::{self, History};
-use crate::config::{self, WindowKind, WindowLook, WindowPlace};
+use crate::config::{self, WindowKind, WindowLook, WindowPlace, is_web_address};
 use crate::frame;
 use crate::native::shell::{self, FIRST_OWN_TIMER, Make, Shell};
 use crate::native::ui::{Charts, CompactWindow, Host, Theme};
@@ -247,7 +247,7 @@ fn first_size(readings: &Snapshot) -> (i32, i32) {
     )
 }
 
-/// Connects the layout's buttons and switches to the window.
+/// Connects the layout's buttons to the window.
 fn listen(ui: &CompactWindow, hwnd: HWND, link: &Rc<RefCell<Option<String>>>) {
     let ask = move |ask: Ask| {
         // SAFETY: posting to this thread's own window; one that has gone
@@ -326,7 +326,9 @@ pub fn set_live(live: bool) {
     }
 }
 
-/// Closes the window, if it is open, and remembers where it was.
+/// Closes the window, if it is open, and remembers where it was. With it
+/// closed already this does nothing, so it is safe to call again: the
+/// tray closes it as the session ends and once more on the way out.
 pub fn close() {
     if let Some(place) = shut() {
         config::remember_window_place(WindowKind::Compact, place);
@@ -404,12 +406,8 @@ impl Open {
             Ask::Full => crate::tray::open_full(),
             Ask::Settings => crate::tray::open_settings(),
             Ask::Link => {
-                // The addresses are the service checks', from the
-                // settings file; only web addresses go to the browser.
                 let link = self.link.borrow_mut().take();
-                if let Some(link) = link
-                    && (link.starts_with("https://") || link.starts_with("http://"))
-                {
+                if let Some(link) = link_to_open(link) {
                     open_external(&link);
                 }
             }
@@ -421,6 +419,13 @@ impl Open {
             }
         }
     }
+}
+
+/// Where a pressed service link goes, if anywhere. The addresses are the
+/// service checks', from the settings file; only web addresses go to the
+/// browser, with their scheme in any case, as Settings takes them.
+fn link_to_open(link: Option<String>) -> Option<String> {
+    link.filter(|link| is_web_address(link))
 }
 
 unsafe extern "system" fn window_proc(
@@ -512,8 +517,33 @@ mod tests {
     };
 
     use super::super::tests::snapshot;
-    use super::{Ask, Feed, WindowLook, open, raise, shut};
+    use super::{Ask, Feed, WindowLook, link_to_open, open, raise, shut};
     use crate::native::shell::{lparam, pump};
+
+    #[test]
+    fn only_web_addresses_go_to_the_browser_in_any_case() {
+        let opened = |link: &str| link_to_open(Some(link.to_string()));
+        for link in [
+            "https://versyx.digital/",
+            "http://192.168.1.1/",
+            // The settings file takes the scheme in capitals too.
+            "HTTPS://example.com",
+            "Http://nas.local/",
+        ] {
+            assert_eq!(opened(link).as_deref(), Some(link));
+        }
+        for link in [
+            "file:///C:/Windows",
+            "https:/example.com",
+            "ftp://example.com",
+            "http",
+            "",
+        ] {
+            assert_eq!(opened(link), None);
+        }
+        // A press with no link behind it.
+        assert_eq!(link_to_open(None), None);
+    }
 
     #[test]
     fn every_ask_survives_being_posted() {
@@ -633,6 +663,9 @@ mod tests {
         assert!(super::open().is_none());
         // SAFETY: a query about a handle, which may be stale.
         assert_eq!(unsafe { IsWindow(hwnd) }, 0);
+        // Closing it again, as on the way out after the session has
+        // ended, does nothing.
+        assert!(shut().is_none());
         let _ = stop.send(());
         collector.join().expect("the runtime's thread ends");
     }

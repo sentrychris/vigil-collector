@@ -32,7 +32,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   try {
     body = text ? JSON.parse(text) : null;
   } catch {
-    // Not JSON: the public server answering instead of the window's own.
+    // Not JSON: the public server answering instead of the private listener.
   }
   if (!response.ok) {
     const message =
@@ -63,8 +63,11 @@ export const useControlStore = defineStore("control", {
   }),
   actions: {
     /**
-     * Finds out whether the control API is here. It is only in the Vigil
-     * window; a browser gets a 404 and never sees a Settings link.
+     * Finds out whether the control API is here. It is only on the
+     * collector's private listener: the full dashboard's window's, or one
+     * opened for development (VIGIL_CONTROL_PORT and VIGIL_CONTROL_TOKEN).
+     * A browser on the public server gets a 404 and never sees a Settings
+     * button.
      */
     async detect(): Promise<boolean> {
       if (this.available !== null) return this.available;

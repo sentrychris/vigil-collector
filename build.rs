@@ -6,11 +6,17 @@
 //! the fonts they name built in, and ``src/native/mod.rs`` includes the
 //! result.
 //!
-//! For the dashboard, Cargo reruns this only when a source file changes, and Vite
-//! writes the result to ``web/dist``, which ``src/server/http.rs`` embeds.
-//! It needs Node.js 18+ with npm on ``PATH``. Set ``VIGIL_SKIP_WEB_BUILD=1``
-//! to use an existing ``web/dist`` as-is (for example one built in an
-//! earlier CI step).
+//! For the dashboard, Vite writes the result to ``web/dist``, which
+//! ``src/server/http.rs`` embeds. Cargo reruns this script, and with it the
+//! dashboard build, when one of the ``WATCH`` paths changes (the favicon is
+//! in ``web/public``, so on every target), but also when the layouts in
+//! ``ui/`` or their fonts change (Slint's compiler asks for that), when
+//! ``VIGIL_SKIP_WEB_BUILD`` or Slint's own ``SLINT_*`` variables change,
+//! and, for Windows targets only, when ``Cargo.toml`` or
+//! ``SOURCE_DATE_EPOCH`` changes (both feed the version details). It needs
+//! Node.js 20.19 or newer with npm on ``PATH``. Set
+//! ``VIGIL_SKIP_WEB_BUILD=1`` to use an existing ``web/dist`` as-is (for
+//! example one built in an earlier CI step).
 //!
 //! For Windows targets it also gives the executable the dashboard's
 //! favicon as its icon, so Explorer and the taskbar show the same picture
@@ -98,7 +104,7 @@ fn npm(args: &[&str]) {
         Ok(s) if s.success() => {}
         Ok(s) => fail(&format!("`npm {}` failed ({s}).", args.join(" "))),
         Err(e) => fail(&format!(
-            "couldn't run npm ({e}). Install Node.js 18 or newer from https://nodejs.org \
+            "couldn't run npm ({e}). Install Node.js 20.19 or newer from https://nodejs.org \
              so npm is on PATH."
         )),
     }

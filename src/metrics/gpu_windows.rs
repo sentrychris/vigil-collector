@@ -23,8 +23,8 @@ use super::pdh::Pdh;
 use crate::snapshot::Gpu;
 
 const POLL_EVERY: Duration = Duration::from_secs(1);
-/// How many polls pass between looks at which cards there are, and, on a
-/// PC without the counters, between tries at opening them.
+/// How many polls pass between looks at which cards there are, and
+/// between tries at opening the counters that couldn't be opened.
 const LOOK_EVERY: u64 = 30;
 
 const ENGINES: &str = "\\GPU Engine(*)\\Utilization Percentage";
@@ -84,6 +84,17 @@ impl Counters {
             shared: Pdh::open(SHARED),
         })
     }
+
+    /// Tries again at the memory counters that couldn't be opened, so a
+    /// card's memory doesn't read as none in use for good.
+    fn open_missing(&mut self) {
+        if self.dedicated.is_none() {
+            self.dedicated = Pdh::open(DEDICATED);
+        }
+        if self.shared.is_none() {
+            self.shared = Pdh::open(SHARED);
+        }
+    }
 }
 
 fn poll(latest: Weak<Mutex<Latest>>) {
@@ -100,8 +111,9 @@ fn poll(latest: Weak<Mutex<Latest>>) {
 
         if tick.is_multiple_of(LOOK_EVERY) {
             adapters = kmt::adapters();
-            if counters.is_none() {
-                counters = Counters::open();
+            match counters.as_mut() {
+                Some(open) => open.open_missing(),
+                None => counters = Counters::open(),
             }
         }
         tick = tick.wrapping_add(1);
@@ -320,5 +332,28 @@ mod tests {
         for _ in 0..2 {
             let _ = read(counters.as_mut(), &adapters);
         }
+    }
+
+    /// A memory counter that couldn't be opened is opened at the next try,
+    /// where this machine has it.
+    #[test]
+    fn a_memory_counter_that_failed_is_tried_again() {
+        let Some(mut counters) = Counters::open() else {
+            return;
+        };
+        let had = (counters.dedicated.is_some(), counters.shared.is_some());
+        counters.dedicated = None;
+        counters.shared = None;
+        counters.open_missing();
+        assert_eq!(
+            (counters.dedicated.is_some(), counters.shared.is_some()),
+            had
+        );
+        // And the ones that are open are left as they are.
+        counters.open_missing();
+        assert_eq!(
+            (counters.dedicated.is_some(), counters.shared.is_some()),
+            had
+        );
     }
 }

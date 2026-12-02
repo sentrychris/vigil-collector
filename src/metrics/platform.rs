@@ -44,9 +44,10 @@ pub fn distro() -> String {
 }
 
 pub fn kernel() -> String {
-    // Fixed for the life of the process; cached so the per-tick sampler
-    // doesn't re-read /proc or the Windows registry every second. On
-    // Windows the "kernel version" is the OS build number (e.g. "26100").
+    // Fixed for the life of the process; cached so the sampler doesn't ask
+    // the system again every tick (``uname`` on Linux, the registry on
+    // Windows). On Windows the "kernel version" is the OS build number
+    // (e.g. "26100").
     KERNEL
         .get_or_init(|| System::kernel_version().unwrap_or_default())
         .clone()

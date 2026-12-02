@@ -4,7 +4,7 @@ pub mod probes;
 pub mod worker;
 pub mod ws;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -71,8 +71,9 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The desktop window's own server: the same dashboard and API plus the
-/// control API, all behind ``control::guard``. No CORS headers, so only
+/// The private listener's server, for the full dashboard's window: the
+/// same dashboard and API plus the control API, all behind
+/// ``control::guard``. No CORS headers, so only
 /// pages it served itself can read its answers.
 pub fn private_router(state: AppState, control: control::Control) -> Router {
     routes()
@@ -86,16 +87,19 @@ pub fn private_router(state: AppState, control: control::Control) -> Router {
 }
 
 /// Turns a listen address from the settings file or the command line
-/// into a socket address.
-pub fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
+/// into a socket address. ``localhost`` is always ``127.0.0.1``, and an
+/// IP address is taken as it is. Any other name is looked up on tokio's
+/// blocking pool, so a slow answer doesn't hold up the runtime's thread
+/// (the WebSocket sessions and the sampler's ticks) while it waits.
+pub async fn resolve_addr(host: &str, port: u16) -> anyhow::Result<SocketAddr> {
     if host.eq_ignore_ascii_case("localhost") {
         return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
     }
-    let mut iter = (host, port)
-        .to_socket_addrs()
+    let mut iter = tokio::net::lookup_host((host, port))
+        .await
         .map_err(|e| anyhow::anyhow!("could not resolve {host}: {e}"))?;
     iter.next()
         .ok_or_else(|| anyhow::anyhow!("could not resolve {host}"))
@@ -160,9 +164,9 @@ pub async fn bind(addr: SocketAddr, search: bool) -> anyhow::Result<tokio::net::
     ))
 }
 
-/// What a listener serves with. The public server and the desktop
-/// window's private one share the sampler's output and tick rate, and
-/// each has its own count of, and cap on, WebSocket sessions.
+/// What a listener serves with. The public server and the private one
+/// (the full dashboard's window's) share the sampler's output and tick
+/// rate, and each has its own count of, and cap on, WebSocket sessions.
 pub struct Serve {
     pub sampler_json: Arc<CachedJson>,
     pub push_interval_ms: Arc<AtomicU64>,
@@ -170,8 +174,7 @@ pub struct Serve {
     /// Open WebSocket sessions (dashboards watching live). The caller owns
     /// it so the tray menu and Settings can show it.
     pub active_ws: Arc<AtomicUsize>,
-    /// Set for the desktop window's private listener, which also serves
-    /// the control API.
+    /// Set for the private listener, which also serves the control API.
     pub control: Option<control::Control>,
 }
 
@@ -240,19 +243,19 @@ mod bind_tests {
     use super::{bind, browsable, resolve_addr};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    #[test]
-    fn resolves_localhost_and_literals() {
+    #[tokio::test]
+    async fn resolves_localhost_and_literals() {
         assert_eq!(
-            resolve_addr("localhost", 1).unwrap().ip(),
+            resolve_addr("localhost", 1).await.unwrap().ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
         assert_eq!(
-            resolve_addr("LOCALHOST", 1).unwrap().ip(),
+            resolve_addr("LOCALHOST", 1).await.unwrap().ip(),
             IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
-        assert_eq!(resolve_addr("0.0.0.0", 4500).unwrap().port(), 4500);
+        assert_eq!(resolve_addr("0.0.0.0", 4500).await.unwrap().port(), 4500);
         assert_eq!(
-            resolve_addr("::1", 1).unwrap().ip(),
+            resolve_addr("::1", 1).await.unwrap().ip(),
             IpAddr::V6(Ipv6Addr::LOCALHOST)
         );
     }

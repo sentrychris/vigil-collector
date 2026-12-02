@@ -37,10 +37,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -75,15 +76,16 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetIconInfo, GetMessageW, GetSystemMetrics, GetWindowTextW, HICON, ICONINFO, LR_DEFAULTCOLOR,
-    MB_ICONERROR, MB_OK, MENUITEMINFOW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG,
-    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SM_CXSMICON, SW_HIDE, SW_SHOWNORMAL, SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW,
-    SetWindowTextW, ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSW,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreatePopupMenu,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW,
+    FindWindowW, GetCursorPos, GetIconInfo, GetMessageW, GetSystemMetrics, GetWindowTextW, HICON,
+    ICONINFO, KillTimer, LR_DEFAULTCOLOR, MB_ICONERROR, MB_OK, MENUITEMINFOW, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, MIIM_BITMAP, MSG, MSGFLT_ALLOW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SW_HIDE, SW_SHOWNORMAL,
+    SetForegroundWindow, SetMenuDefaultItem, SetMenuItemInfoW, SetTimer, SetWindowTextW,
+    ShowWindow, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW,
 };
 
 /// Set on the tray process so it knows it is the copy, not the launcher.
@@ -113,7 +115,7 @@ const ID_SETTINGS: usize = 8;
 const ID_SERVING: usize = 9;
 const ID_FULL: usize = 10;
 const WM_TRAY: u32 = WM_APP + 1;
-/// Posted by a second copy to the running one: open the window.
+/// Posted by a second copy to the running one: open the Vigil window.
 const WM_OPEN_DASHBOARD: u32 = WM_APP + 2;
 /// Posted by ``TrayHandle::set_url``: the server moved, stopped or
 /// started. ``lparam`` is a ``Box<Option<String>>`` to take over.
@@ -125,6 +127,14 @@ const INSTANCE_MUTEX: &str = "Global\\VigilCollector";
 /// Start of the tray window's title, which is followed by the dashboard
 /// URL so a second copy can say where the running one is.
 const WINDOW_TITLE: &str = "Vigil ";
+/// The tray window's timer for trying again to add an icon the taskbar
+/// couldn't take, and how often it tries.
+const ICON_TIMER: usize = 1;
+const ICON_RETRY_MS: u32 = 5_000;
+/// How long the tray holds a sign-out or shutdown for Vigil to stop.
+/// After about five seconds Windows offers to close programs that hold
+/// it up.
+const END_SESSION_WAIT: Duration = Duration::from_millis(4_500);
 
 /// ``DETACHED_PROCESS``: the copy gets no console at all, so nothing
 /// flashes on screen and closing the terminal doesn't stop it.
@@ -398,7 +408,8 @@ fn running_url() -> Option<String> {
         .map(str::to_string)
 }
 
-/// Asks the running copy to open its dashboard. False if it has no tray
+/// Asks the running copy to open the Vigil window (the compact one, or
+/// the full dashboard if that can't be made). False if it has no tray
 /// window to ask.
 fn show_running() -> bool {
     let hwnd = running_window();
@@ -443,10 +454,17 @@ pub struct Windows {
 }
 
 /// The tray icon. It lives on its own thread, which runs the Win32
-/// message loop the icon and its menu need. Dropping it removes the icon.
+/// message loop the icon, its menu and Vigil's windows need. ``close``
+/// takes the icon and the windows away. Dropping it does too, and then
+/// lets a sign-out the tray is holding open go on (see
+/// ``session_ending``) and waits for the thread to end.
 pub struct Tray {
     hwnd: usize,
     thread: Option<JoinHandle<()>>,
+    /// Told when ``main`` has shut down.
+    shut_down: Arc<ShutDown>,
+    /// ``close`` has been asked for.
+    closed: bool,
 }
 
 impl Tray {
@@ -454,6 +472,10 @@ impl Tray {
     /// menu. ``connections`` is the server's count of open WebSocket
     /// sessions, read each time the menu opens. ``windows`` is what the
     /// windows opened from here need.
+    ///
+    /// An error means the thread or its hidden window couldn't be made.
+    /// An icon the taskbar can't take yet isn't one: it is added as soon
+    /// as it can be (see ``show_icon``).
     pub fn start(
         url: String,
         requests: UnboundedSender<Request>,
@@ -461,13 +483,18 @@ impl Tray {
         windows: Windows,
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = std_mpsc::channel();
+        let shut_down = Arc::new(ShutDown::default());
+        let told = shut_down.clone();
         let thread = std::thread::Builder::new()
             .name("tray".into())
-            .spawn(move || run(url, requests, connections, windows, ready_tx))?;
+            .spawn(move || run(url, requests, connections, windows, told, ready_tx))
+            .map_err(|e| anyhow::anyhow!("couldn't start the tray's thread: {e}"))?;
         match ready_rx.recv() {
             Ok(Ok(hwnd)) => Ok(Self {
                 hwnd,
                 thread: Some(thread),
+                shut_down,
+                closed: false,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -480,6 +507,43 @@ impl Tray {
     /// A way to tell the tray about the server from another thread.
     pub fn handle(&self) -> TrayHandle {
         TrayHandle { hwnd: self.hwnd }
+    }
+
+    /// Takes the icon away and closes Vigil's windows, without waiting:
+    /// the tray thread does it, and then ends.
+    pub fn close(&mut self) {
+        if !std::mem::replace(&mut self.closed, true) {
+            // SAFETY: the window belongs to the tray thread, which closes
+            // it on WM_CLOSE. Once it has gone, posting just fails.
+            unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) };
+        }
+    }
+}
+
+/// How the tray thread, when Windows is signing out or shutting down,
+/// waits for ``main`` to finish shutting down (see ``session_ending``).
+#[derive(Default)]
+struct ShutDown {
+    done: Mutex<bool>,
+    told: Condvar,
+}
+
+impl ShutDown {
+    /// Shutting down is over: a thread waiting for it goes on.
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.told.notify_all();
+    }
+
+    /// Waits until ``finish``, for ``limit`` at most. False if the time ran
+    /// out first.
+    fn wait(&self, limit: Duration) -> bool {
+        let done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, _) = self
+            .told
+            .wait_timeout_while(done, limit, |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+        *done
     }
 }
 
@@ -509,9 +573,10 @@ impl TrayHandle {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // SAFETY: the window belongs to the tray thread, which is still
-        // running its message loop until it handles this WM_CLOSE.
-        unsafe { PostMessageW(self.hwnd as HWND, WM_CLOSE, 0, 0) };
+        // First, or a tray thread holding a sign-out open would wait out
+        // ``END_SESSION_WAIT`` before it got to the WM_CLOSE.
+        self.shut_down.finish();
+        self.close();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -535,6 +600,11 @@ struct State {
     /// Settings.
     warned_compact: bool,
     warned_settings: bool,
+    /// Told when ``main`` has shut down (see ``session_ending``).
+    shut_down: Arc<ShutDown>,
+    /// Windows is signing out or shutting down: nothing opens again,
+    /// and the icon stays away.
+    ending: bool,
 }
 
 thread_local! {
@@ -590,14 +660,72 @@ fn server_changed(hwnd: HWND, url: Option<String>) {
     }
 }
 
-fn add_icon() {
-    let icon = STATE.with_borrow(|state| state.as_ref().map(|s| s.icon));
-    if let Some(icon) = icon {
-        // SAFETY: the struct is fully initialised and its window is alive.
-        unsafe {
-            Shell_NotifyIconW(NIM_ADD, &icon);
+/// Puts the icon in the notification area. If the taskbar can't take it
+/// yet (Explorer still starting, just after signing in, or too busy to
+/// answer), the window stays and tries again every ``ICON_RETRY_MS``
+/// until it can. A taskbar that appears later asks for it as well
+/// (``TaskbarCreated``). An icon that gets in after a failed try is
+/// logged.
+fn show_icon(hwnd: HWND) {
+    if add_icon() {
+        // SAFETY: a plain call on this thread's own window. It succeeds
+        // only when the retry timer was running, so after a failed try.
+        if unsafe { KillTimer(hwnd, ICON_TIMER) } != 0 {
+            tracing::info!("The tray icon is in the notification area now");
+        }
+        return;
+    }
+    tracing::warn!("The taskbar couldn't take the tray icon yet, so trying again until it can");
+    // SAFETY: a plain call on this thread's own window.
+    unsafe { SetTimer(hwnd, ICON_TIMER, ICON_RETRY_MS, None) };
+}
+
+/// Adds the icon. False if the taskbar couldn't take it.
+fn add_icon() -> bool {
+    let Some(icon) = STATE.with_borrow(|state| state.as_ref().map(|s| s.icon)) else {
+        return false;
+    };
+    // SAFETY: the struct is fully initialised and its window is alive.
+    unsafe {
+        // An add that timed out may have gone through all the same. Then
+        // adding fails from there on, and changing the icon finds it.
+        let added =
+            Shell_NotifyIconW(NIM_ADD, &icon) != 0 || Shell_NotifyIconW(NIM_MODIFY, &icon) != 0;
+        if added {
             Shell_NotifyIconW(NIM_SETVERSION, &icon);
         }
+        added
+    }
+}
+
+/// Windows is signing out or shutting down, and may end the process as
+/// soon as every program has answered ``WM_ENDSESSION``. So before this
+/// one answers, Vigil's windows close (remembering where they were), the
+/// icon goes, the supervisor is asked to quit, and the thread waits, for
+/// ``END_SESSION_WAIT`` at most, until ``main`` has shut down and drops
+/// the ``Tray``. Nothing ``main`` does meanwhile waits on this thread:
+/// it only posts to it.
+fn session_ending(hwnd: HWND) {
+    tracing::info!("Windows is signing out or shutting down");
+    settings::close();
+    compact::close();
+    window::close();
+    let Some((icon, shut_down)) = STATE.with_borrow_mut(|s| {
+        s.as_mut().map(|s| {
+            s.ending = true;
+            (s.icon, s.shut_down.clone())
+        })
+    }) else {
+        return;
+    };
+    // SAFETY: plain calls for this thread's own window and its icon.
+    unsafe {
+        KillTimer(hwnd, ICON_TIMER);
+        Shell_NotifyIconW(NIM_DELETE, &icon);
+    }
+    send(Request::Quit);
+    if !shut_down.wait(END_SESSION_WAIT) {
+        tracing::warn!("Windows is going on before Vigil has finished stopping");
     }
 }
 
@@ -606,6 +734,7 @@ fn run(
     requests: UnboundedSender<Request>,
     connections: Arc<AtomicUsize>,
     windows: Windows,
+    shut_down: Arc<ShutDown>,
     ready: std_mpsc::Sender<Result<usize, String>>,
 ) {
     // SAFETY: all calls below are plain Win32 calls on this thread, with
@@ -615,7 +744,7 @@ fn run(
         // created at the size the taskbar really draws it, and the menu
         // isn't bitmap-stretched on scaled displays.
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        // ShellExecuteW (opening the browser) and the Vigil window's
+        // ShellExecuteW (opening the browser) and the full dashboard's
         // WebView2 control both want COM set up on the calling thread,
         // single-threaded as for any UI thread.
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
@@ -669,10 +798,15 @@ fn run(
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         set_tip(&mut icon, &tooltip(Some(&url)));
 
+        let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        // Explorer runs as the signed-in user, so a copy run as
+        // administrator wouldn't hear its TaskbarCreated without this.
+        ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, std::ptr::null_mut());
+
         STATE.set(Some(State {
             icon,
             requests,
-            taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
+            taskbar_created,
             connections,
             url: Some(url),
             feed: windows.feed,
@@ -681,18 +815,11 @@ fn run(
             warned: false,
             warned_compact: false,
             warned_settings: false,
+            shut_down,
+            ending: false,
         }));
 
-        if Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
-            STATE.set(None);
-            DestroyWindow(hwnd);
-            if !hicon.is_null() {
-                DestroyIcon(hicon);
-            }
-            let _ = ready.send(Err("couldn't add the notification area icon".into()));
-            return;
-        }
-        Shell_NotifyIconW(NIM_SETVERSION, &icon);
+        show_icon(hwnd);
         let _ = ready.send(Ok(hwnd as usize));
 
         let mut msg: MSG = std::mem::zeroed();
@@ -1079,10 +1206,19 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let taskbar_created = STATE.with_borrow(|s| s.as_ref().map_or(0, |s| s.taskbar_created));
+    let (taskbar_created, ending) = STATE.with_borrow(|s| {
+        s.as_ref()
+            .map_or((0, false), |s| (s.taskbar_created, s.ending))
+    });
     // SAFETY: called by the system on the tray thread for its own window.
     unsafe {
         match msg {
+            // Once the session is ending, what was queued behind
+            // WM_ENDSESSION (a double-click, a menu choice, a second copy
+            // asking for the window, the icon coming back) is let go:
+            // nothing reopens while Vigil stops.
+            WM_TRAY | WM_OPEN_DASHBOARD | WM_COMMAND | WM_TIMER if ending => 0,
+            m if ending && m != 0 && m == taskbar_created => 0,
             WM_TRAY => {
                 // With NOTIFYICON_VERSION_4 the event is in the low word.
                 let event = (lparam as u32) & 0xFFFF;
@@ -1125,9 +1261,16 @@ unsafe extern "system" fn window_proc(
                 }
                 0
             }
-            // Signing out or shutting down: stop cleanly while there's time.
+            // Signing out or shutting down: stop cleanly before answering.
             WM_ENDSESSION if wparam != 0 => {
-                send(Request::Quit);
+                session_ending(hwnd);
+                0
+            }
+            WM_TIMER if wparam == ICON_TIMER => {
+                if add_icon() {
+                    KillTimer(hwnd, ICON_TIMER);
+                    tracing::info!("The tray icon is in the notification area now");
+                }
                 0
             }
             WM_CLOSE => {
@@ -1142,9 +1285,10 @@ unsafe extern "system" fn window_proc(
                 PostQuitMessage(0);
                 0
             }
-            // Explorer restarted and lost every icon: add ours back.
+            // The taskbar has just been made: Explorer started late (just
+            // after signing in) or restarted and lost every icon. Add ours.
             m if m != 0 && m == taskbar_created => {
-                add_icon();
+                show_icon(hwnd);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1154,7 +1298,27 @@ unsafe extern "system" fn window_proc(
 
 #[cfg(test)]
 mod tests {
-    use super::{DOT_RGB, dot_pixels, premultiply, status_text, strip_ansi, tooltip};
+    use super::{DOT_RGB, ShutDown, dot_pixels, premultiply, status_text, strip_ansi, tooltip};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_sign_out_waits_for_the_shutdown_but_not_for_ever() {
+        let shut_down = Arc::new(ShutDown::default());
+        let start = Instant::now();
+        assert!(!shut_down.wait(Duration::from_millis(50)));
+        assert!(start.elapsed() >= Duration::from_millis(50));
+
+        let told = shut_down.clone();
+        let main = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            told.finish();
+        });
+        assert!(shut_down.wait(Duration::from_secs(30)));
+        main.join().unwrap();
+        // Once it is over, there is nothing to wait for.
+        assert!(shut_down.wait(Duration::ZERO));
+    }
 
     #[test]
     fn strips_colour_codes() {

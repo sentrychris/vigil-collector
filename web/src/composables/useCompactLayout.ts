@@ -1,11 +1,13 @@
 /**
  * Whether the dashboard should be the compact one.
  *
- * The Vigil window opens small, as a desktop monitor that sits in a corner
- * of the screen, and at that size it shows a layout made for it: one tight
- * column where everything fits without scrolling. Made wide or maximised,
- * the same window shows the full dashboard. A browser always gets the full
- * dashboard, whatever its width.
+ * The full dashboard's window (Vigil's WebView2 window) first opens wide
+ * enough for the full dashboard. Made narrower than ``FULL_FROM_PX``, it
+ * shows a layout made for that: one tight column where everything fits
+ * without scrolling. A browser always gets the full dashboard, whatever
+ * its width.
+ * (The small corner monitor, the compact window, is Vigil's own native
+ * window and doesn't use this page.)
  */
 import { computed, ref } from "vue";
 import { useWindowFrame } from "./useWindowFrame";

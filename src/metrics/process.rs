@@ -198,9 +198,10 @@ pub fn collect_top(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<Proce
         // by PSS seen so far (sorted desc). Stop once the next candidate's
         // RSS no longer exceeds the smallest PSS in the running top-N —
         // RSS is monotone descending and PSS ≤ RSS, so no later entry can
-        // break in either. Exact result; typically ~10-20 PSS reads on a
-        // normal system, degrading to reading all entries only under
-        // pathological shared-page compression.
+        // break in either. Exact result; typically ~10-20 groups' PSS is
+        // read on a normal system (one smaps_rollup per member pid),
+        // degrading to reading all entries only under pathological
+        // shared-page compression.
         let mut top: Vec<(String, Aggregated)> = Vec::with_capacity(TOP_N + 1);
         for (name, mut agg) in entries.into_iter() {
             if top.len() == TOP_N && agg.mem_mb <= top[TOP_N - 1].1.mem_mb {
@@ -268,9 +269,10 @@ pub fn refresh_kind() -> sysinfo::ProcessRefreshKind {
 /// shape of ``collect_top`` but sorts on summed CPU instead of memory.
 /// sysinfo's per-process CPU% is computed from utime/stime deltas
 /// between consecutive refreshes — with the sampler scanning every 5
-/// ticks (~5s), values reflect that window, not instantaneous load. The
-/// streaming bound used for PSS doesn't apply here: CPU% has no cheap
-/// upper bound, so we sort the full set and truncate.
+/// ticks (5 s at the default 1 s tick), values reflect that window, not
+/// instantaneous load. The streaming bound used for PSS doesn't apply
+/// here: CPU% has no cheap upper bound, so we sort the full set and
+/// truncate.
 pub fn collect_top_cpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<ProcessCpu> {
     let mut by_name: HashMap<String, AggregatedCpu> = HashMap::new();
 
@@ -289,8 +291,8 @@ pub fn collect_top_cpu(sys: &System, users: &Users, gpu: &GpuByProcess) -> Vec<P
         entry.members.gpu_pct += gpu_of(gpu, pid_u);
         entry.members.pids.push(pid_u);
         // Keep a single representative pid per name group — the
-        // highest-CPU one, so clicking through to "details" lands on the
-        // process actually driving the load. (Ties keep the lower pid so
+        // highest-CPU one, the process actually driving the load. (Vigil's
+        // own pages use it only as a row's key. Ties keep the lower pid so
         // an idle group doesn't flip between members from scan to scan.)
         if entry.pid == 0
             || cpu_pct > entry.pid_cpu

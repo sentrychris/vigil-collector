@@ -512,7 +512,8 @@ component Services inherits Rectangle {
 }
 
 // ─── Top processes ────────────────────────────────────────────────────
-// The busiest programs, by processor or by memory, one line each.
+// The busiest programs, by processor, by graphics card or by memory, one
+// line each.
 
 export struct ProcessRow {
     name: string,
@@ -528,8 +529,12 @@ export struct ProcessRow {
 component SortHeading inherits Rectangle {
     in property <string> label;
     in property <bool> active;
+    // Whether there is anything to sort by. Without, it is only words, as
+    // the other headings are: it neither lights up nor takes a press.
+    in property <bool> enabled: true;
     callback chosen();
     area := TouchArea {
+        enabled: root.enabled;
         clicked => {
             root.chosen();
         }
@@ -541,7 +546,7 @@ component SortHeading inherits Rectangle {
         font-family: Type.mono-semibold;
         font-size: 9.5px;
         letter-spacing: 1.14px;
-        color: root.active ? Theme.accent : area.has-hover ? Theme.text : Theme.dim;
+        color: root.active ? Theme.accent : root.enabled && area.has-hover ? Theme.text : Theme.dim;
         horizontal-alignment: right;
         vertical-alignment: center;
     }
@@ -650,10 +655,14 @@ component Processes inherits Rectangle {
                     root.chosen = ProcessSort.cpu;
                 }
             }
+            // A heading to sort by only with a list by graphics card to
+            // show, as on the web page. Without one, the column still
+            // shows each process's share of the card.
             if root.gpu: SortHeading {
                 x: parent.width - 78px - 52px;
                 width: 52px;
                 label: "GPU";
+                enabled: root.by-gpu.length > 0;
                 active: root.sort == ProcessSort.gpu;
                 chosen => {
                     root.chosen = ProcessSort.gpu;
@@ -790,7 +799,8 @@ component Processes inherits Rectangle {
 // ─── The title bar ────────────────────────────────────────────────────
 // The window has no title bar of its own; this is it. Pressing an empty
 // part of it moves the window, which the program arranges with Windows
-// itself (see `caption-until` below and src/compact/host.rs).
+// itself (see `caption-until` below, src/native/shell.rs and
+// src/native/bar.rs).
 
 component TitleBar inherits BarBack {
     in property <bool> live;

@@ -12,9 +12,10 @@ export default defineConfig(({ mode }) => {
   const api = ["/system", "/network", "/probes", "/worker"];
 
   // The Settings page talks to the collector's private listener, which only
-  // the Vigil window normally reaches. To work on it, start a collector with
-  // VIGIL_CONTROL_PORT and VIGIL_CONTROL_TOKEN set and give the same two to
-  // ``npm run dev``; the token is added here so the page needs no session.
+  // the full dashboard's window normally reaches. To work on it, start a
+  // collector with VIGIL_CONTROL_PORT and VIGIL_CONTROL_TOKEN set and give
+  // the same two to ``npm run dev``; the token is added here so the page
+  // needs no session.
   const control =
     env.VIGIL_CONTROL_PORT && env.VIGIL_CONTROL_TOKEN
       ? {

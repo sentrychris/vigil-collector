@@ -42,19 +42,21 @@ impl Reader {
     /// The card with the most memory, of those that say how busy they
     /// are.
     pub fn read(&mut self) -> Option<Gpu> {
-        let (device, total) = fs::read_dir(&self.cards)
+        let (_, device, total) = fs::read_dir(&self.cards)
             .ok()?
             .flatten()
-            .filter(|entry| is_card(&entry.file_name().to_string_lossy()))
-            .map(|entry| entry.path().join("device"))
-            .filter(|device| device.join("gpu_busy_percent").exists())
-            .map(|device| {
-                let total = number(&device.join("mem_info_vram_total")).unwrap_or(0);
-                (device, total)
+            .filter_map(|entry| {
+                let card = card_number(&entry.file_name().to_string_lossy())?;
+                Some((card, entry.path().join("device")))
             })
-            // The lowest-numbered card wins a tie, whatever order the
-            // directory lists them in.
-            .min_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)))?;
+            .filter(|(_, device)| device.join("gpu_busy_percent").exists())
+            .map(|(card, device)| {
+                let total = number(&device.join("mem_info_vram_total")).unwrap_or(0);
+                (card, device, total)
+            })
+            // The lowest-numbered card wins a tie (card2 before card10),
+            // whatever order the directory lists them in.
+            .min_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)))?;
 
         let name = match &self.named {
             Some((named, name)) if *named == device => name.clone(),
@@ -90,24 +92,37 @@ impl Reader {
     }
 }
 
-/// ``card0``, but not ``card0-DP-1`` (one of its outputs) or
-/// ``renderD128``.
-fn is_card(name: &str) -> bool {
+/// The number of a card: 0 for ``card0``, and none for ``card0-DP-1``
+/// (one of its outputs) or ``renderD128``.
+fn card_number(name: &str) -> Option<u32> {
     name.strip_prefix("card")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?
+        .parse()
+        .ok()
 }
 
 fn number(path: &Path) -> Option<u64> {
     fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// The first of the card's sensors with a plausible reading, in °C.
 fn temperature(device: &Path) -> Option<f64> {
-    fs::read_dir(device.join("hwmon"))
-        .ok()?
-        .flatten()
-        .find_map(|sensor| number(&sensor.path().join("temp1_input")))
+    let sensors = fs::read_dir(device.join("hwmon")).ok()?;
+    first_plausible(
+        sensors
+            .flatten()
+            .filter_map(|sensor| number(&sensor.path().join("temp1_input"))),
+    )
+}
+
+/// The first of some readings, in thousandths of a °C, that a card could
+/// really be at, in °C. A sensor that reads 0, or hundreds of degrees,
+/// is passed over for the next, not taken and then thrown away.
+fn first_plausible(readings: impl IntoIterator<Item = u64>) -> Option<f64> {
+    readings
+        .into_iter()
         .map(|milli| super::round1(milli as f64 / 1000.0))
-        .filter(|celsius| (5.0..=125.0).contains(celsius))
+        .find(|celsius| (5.0..=125.0).contains(celsius))
 }
 
 /// What the card is called: its maker, and its model where the system
@@ -168,7 +183,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use super::{Reader, is_card, model_in, name_from};
+    use super::{Reader, card_number, first_plausible, model_in, name_from};
 
     /// A made-up ``/sys/class/drm`` in the temporary folder, removed
     /// again when dropped.
@@ -223,12 +238,13 @@ mod tests {
 
     #[test]
     fn only_whole_cards_are_cards() {
-        assert!(is_card("card0"));
-        assert!(is_card("card12"));
-        assert!(!is_card("card0-DP-1"));
-        assert!(!is_card("renderD128"));
-        assert!(!is_card("card"));
-        assert!(!is_card("version"));
+        assert_eq!(card_number("card0"), Some(0));
+        assert_eq!(card_number("card12"), Some(12));
+        assert_eq!(card_number("card0-DP-1"), None);
+        assert_eq!(card_number("renderD128"), None);
+        assert_eq!(card_number("card"), None);
+        assert_eq!(card_number("card+1"), None);
+        assert_eq!(card_number("version"), None);
     }
 
     #[test]
@@ -258,6 +274,16 @@ mod tests {
     }
 
     #[test]
+    fn of_two_cards_alike_the_lowest_numbered_is_shown() {
+        let cards = Cards::new("tie");
+        // card10 comes before card2 by name, not by number.
+        cards.card("card10", 70, 8, 1);
+        cards.card("card2", 20, 8, 1);
+        let gpu = Reader::over(cards.path()).read().expect("a card");
+        assert_eq!(gpu.usage, 20.0);
+    }
+
+    #[test]
     fn a_card_that_does_not_say_how_busy_it_is_is_no_reading() {
         let cards = Cards::new("silent");
         // What Intel's driver leaves: a card, and nothing to read on it.
@@ -280,6 +306,35 @@ mod tests {
     fn a_missing_temperature_is_none() {
         let cards = Cards::new("cold");
         cards.card("card0", 1, 8, 1);
+        assert_eq!(Reader::over(cards.path()).read().unwrap().temp, 0.0);
+    }
+
+    #[test]
+    fn the_first_plausible_reading_is_the_temperature() {
+        // In the order given, which a folder's listing can't shuffle.
+        assert_eq!(first_plausible([0, 254_000, 48_000]), Some(48.0));
+        assert_eq!(first_plausible([48_000, 61_500]), Some(48.0));
+        assert_eq!(first_plausible([0, 254_000]), None);
+        assert_eq!(first_plausible([]), None);
+        // Rounded to a tenth first, then held to 5 °C to 125 °C.
+        assert_eq!(first_plausible([4_949, 125_100]), None);
+        assert_eq!(first_plausible([4_950]), Some(5.0));
+        assert_eq!(first_plausible([125_000]), Some(125.0));
+    }
+
+    #[test]
+    fn a_sensor_that_reads_nonsense_is_passed_over() {
+        // Which sensor the folder lists first is up to the filesystem;
+        // ``the_first_plausible_reading_is_the_temperature`` fixes the
+        // order. This checks the card's sensors reach it.
+        let cards = Cards::new("sensors");
+        cards.card("card0", 1, 8, 1);
+        cards.write("card0/device/hwmon/hwmon0/temp1_input", "0\n");
+        cards.write("card0/device/hwmon/hwmon1/temp1_input", "254000\n");
+        cards.write("card0/device/hwmon/hwmon2/temp1_input", "48000\n");
+        assert_eq!(Reader::over(cards.path()).read().unwrap().temp, 48.0);
+        // And none that make sense is no temperature.
+        cards.write("card0/device/hwmon/hwmon2/temp1_input", "0\n");
         assert_eq!(Reader::over(cards.path()).read().unwrap().temp, 0.0);
     }
 

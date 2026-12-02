@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 /** Loads the composables afresh, as a page that starts ``width`` wide,
- *  inside the Vigil window or not. */
+ *  inside the full dashboard's window or not. */
 async function page(width: number, framed: boolean) {
   vi.resetModules();
   Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
@@ -20,7 +20,7 @@ describe("useCompactLayout", () => {
     delete (window as unknown as { ipc?: unknown }).ipc;
   });
 
-  it("is compact in the Vigil window at its usual size", async () => {
+  it("is compact in the full dashboard's window when it is narrow", async () => {
     const { compact } = await page(420, true);
     expect(compact.value).toBe(true);
   });

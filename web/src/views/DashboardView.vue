@@ -27,7 +27,7 @@ useDocumentTitle("Host Overview");
 
 const loader = useLoadingStore();
 const system = useSystemStore();
-// The Vigil window at its usual small size gets a layout of its own.
+// The full dashboard's window made narrow gets a layout of its own.
 const { compact } = useCompactLayout();
 
 // The graphics card, on a machine that has one the collector can read.
@@ -49,9 +49,11 @@ const memAxisMax = computed(() =>
   Math.max(1, Math.ceil(system.realtime.mem.total || system.data.mem?.total || 16)),
 );
 
+// In the mode chosen last time, else the build's default. Coming back from
+// Settings finds it already running and changes nothing.
 onBeforeMount(() => {
   const connectionType = system.connectionType ?? config.api.connectionType;
-  system.connect({ websocket: connectionType === "websocket", refresh: false });
+  system.connect({ websocket: connectionType === "websocket" });
 });
 </script>
 
@@ -213,7 +215,7 @@ onBeforeMount(() => {
             <div class="card panel-card border-0 shadow-lg">
               <SectionHeader
                 title="CPU Usage"
-                subtitle="Last 60s · %"
+                subtitle="Last 30s · %"
                 icon="fa-solid fa-wave-square"
                 tone="purple"
               />
@@ -232,7 +234,7 @@ onBeforeMount(() => {
             <div class="card panel-card border-0 shadow-lg">
               <SectionHeader
                 title="Memory Usage"
-                subtitle="System total · 60s · GiB"
+                subtitle="System total · 30s · GiB"
                 icon="fa-solid fa-wave-square"
                 tone="amber"
               />
@@ -257,7 +259,7 @@ onBeforeMount(() => {
             <div class="card panel-card border-0 shadow-lg flex-fill">
               <SectionHeader
                 title="Top Processes"
-                subtitle="Per-process RSS · top 10"
+                subtitle="Per-process memory · top 10"
                 icon="fa-solid fa-list-ul"
                 tone="green"
               >
@@ -361,8 +363,9 @@ onBeforeMount(() => {
 }
 
 /* Compact gauge row inside the row-2 "System Resources" panel.
-   Three gauges share the panel-body horizontally; each cell is a CSS
-   container so gauge-value text scales fluidly with the gauge size. */
+   Three gauges (four with a GPU) share the panel-body horizontally; each
+   cell is a CSS container so gauge-value text scales fluidly with the
+   gauge size. */
 .resource-gauges-body {
   display: flex;
   flex-direction: row;

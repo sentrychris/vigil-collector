@@ -1,9 +1,12 @@
-//! Picks one image out of a ``.ico`` file, for the Windows tray icon.
+//! Picks one image out of a ``.ico`` file, for the Vigil logo wherever
+//! Windows shows it: the tray icon, the logo in the tray menu, and the
+//! taskbar and Alt-Tab pictures of every Vigil window (see ``load_icon``
+//! in ``tray.rs`` and ``frame::set_icons``).
 //!
 //! An ``.ico`` file is a small directory followed by the images it lists
 //! (PNG or BMP data). Windows' ``CreateIconFromResourceEx`` takes a single
-//! image, so the tray code needs to find the right one by size. Kept free
-//! of Win32 calls so the tests run on every platform.
+//! image, so the code that makes an icon needs to find the right one by
+//! size. Kept free of Win32 calls so the tests run on every platform.
 
 /// Byte range of the image to use for an icon drawn ``desired`` pixels
 /// square: the smallest image at least that big, or the largest one if

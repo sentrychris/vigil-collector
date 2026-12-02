@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::time::Instant;
 
@@ -6,11 +6,19 @@ use sysinfo::Networks;
 
 use crate::snapshot::{NetIfaceStats, Throughput};
 
+/// Every counted interface's byte counters as they stood at the last
+/// reading, by name, for the next reading to take its rates from.
 #[derive(Clone, Debug)]
 pub struct NetIoPrev {
-    pub at: Instant,
-    pub recv: u64,
-    pub sent: u64,
+    at: Instant,
+    counters: HashMap<OsString, Counters>,
+}
+
+/// An interface's bytes received and sent, as its running totals.
+#[derive(Clone, Copy, Debug)]
+struct Counters {
+    recv: u64,
+    sent: u64,
 }
 
 /// Loopback by name (``lo`` on Linux, ``lo0`` on macOS/BSD), or by every
@@ -85,40 +93,63 @@ pub fn hidden_interfaces() -> Hidden {
     Hidden::default()
 }
 
-/// Aggregate rx/tx bytes/sec, derived from the delta of total bytes
-/// received/sent across all interfaces (loopback and filter interfaces
-/// excluded). The first call (no previous reading) returns zeros.
+/// Aggregate rx/tx bytes/sec over all interfaces (loopback and filter
+/// interfaces excluded): what each received and sent since the last call,
+/// added up. The first call (no previous reading) returns zeros.
 pub fn collect_throughput(
     networks: &Networks,
     hidden: &Hidden,
     prev: &mut Option<NetIoPrev>,
 ) -> Throughput {
-    let mut recv = 0u64;
-    let mut sent = 0u64;
+    let mut counters = HashMap::new();
     for (name, data) in networks.iter() {
         if is_loopback(name, data) || hidden.contains(name) {
             continue;
         }
-        recv = recv.saturating_add(data.total_received());
-        sent = sent.saturating_add(data.total_transmitted());
+        counters.insert(
+            name.clone(),
+            Counters {
+                recv: data.total_received(),
+                sent: data.total_transmitted(),
+            },
+        );
     }
-    let now = Instant::now();
-    let last = prev.replace(NetIoPrev {
-        at: now,
-        recv,
-        sent,
-    });
-    let Some(last) = last else {
-        return Throughput::default();
-    };
-    let elapsed = now.duration_since(last.at).as_secs_f64();
-    if elapsed <= 0.0 {
-        return Throughput::default();
+    throughput(counters, Instant::now(), prev)
+}
+
+/// The rates from ``prev`` to ``counters``, read at ``now``, which then
+/// become ``prev``. Only interfaces in both readings count. One that has
+/// just appeared adds nothing yet: Windows drops a disconnected adapter
+/// from the list and adds it again on reconnect, and its running total
+/// would otherwise read as one tick's traffic. One that has gone takes
+/// nothing away from the others. A counter that went backwards (an
+/// adapter reset) counts as nothing.
+fn throughput(
+    counters: HashMap<OsString, Counters>,
+    now: Instant,
+    prev: &mut Option<NetIoPrev>,
+) -> Throughput {
+    let mut rates = Throughput::default();
+    if let Some(last) = prev.as_ref() {
+        let elapsed = now.duration_since(last.at).as_secs_f64();
+        if elapsed > 0.0 {
+            let mut recv = 0u64;
+            let mut sent = 0u64;
+            for (name, current) in &counters {
+                let Some(before) = last.counters.get(name) else {
+                    continue;
+                };
+                recv = recv.saturating_add(current.recv.saturating_sub(before.recv));
+                sent = sent.saturating_add(current.sent.saturating_sub(before.sent));
+            }
+            rates = Throughput {
+                rx_bytes_per_sec: (recv as f64 / elapsed).round() as u64,
+                tx_bytes_per_sec: (sent as f64 / elapsed).round() as u64,
+            };
+        }
     }
-    Throughput {
-        rx_bytes_per_sec: ((recv.saturating_sub(last.recv)) as f64 / elapsed).round() as u64,
-        tx_bytes_per_sec: ((sent.saturating_sub(last.sent)) as f64 / elapsed).round() as u64,
-    }
+    *prev = Some(NetIoPrev { at: now, counters });
+    rates
 }
 
 /// Interface names, sorted so ``/network`` lists them in a stable order
@@ -191,4 +222,120 @@ fn read_proc_net_drops() -> Option<BTreeMap<String, (u64, u64)>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::time::{Duration, Instant};
+
+    use super::{Counters, NetIoPrev, throughput};
+
+    /// One reading: each interface's name and its bytes received and sent.
+    fn reading(interfaces: &[(&str, u64, u64)]) -> HashMap<OsString, Counters> {
+        interfaces
+            .iter()
+            .map(|&(name, recv, sent)| (OsString::from(name), Counters { recv, sent }))
+            .collect()
+    }
+
+    /// The rates over ``readings``, taken a second apart: the last pair's.
+    fn rates(readings: &[&[(&str, u64, u64)]]) -> (u64, u64) {
+        let start = Instant::now();
+        let mut prev: Option<NetIoPrev> = None;
+        let mut last = (0, 0);
+        for (second, interfaces) in readings.iter().enumerate() {
+            let at = start + Duration::from_secs(second as u64);
+            let t = throughput(reading(interfaces), at, &mut prev);
+            last = (t.rx_bytes_per_sec, t.tx_bytes_per_sec);
+        }
+        last
+    }
+
+    #[test]
+    fn the_first_reading_has_nothing_to_measure_from() {
+        assert_eq!(rates(&[&[("Ethernet", 5_000, 3_000)]]), (0, 0));
+    }
+
+    #[test]
+    fn throughput_is_each_interfaces_change_added_up() {
+        assert_eq!(
+            rates(&[
+                &[("Ethernet", 1_000, 500), ("Wi-Fi", 10_000, 2_000)],
+                &[("Ethernet", 3_000, 900), ("Wi-Fi", 14_000, 2_400)],
+            ]),
+            (6_000, 800)
+        );
+        // Per second, over the time between the two.
+        let start = Instant::now();
+        let mut prev = None;
+        throughput(reading(&[("Ethernet", 0, 0)]), start, &mut prev);
+        let t = throughput(
+            reading(&[("Ethernet", 8_000, 4_000)]),
+            start + Duration::from_secs(4),
+            &mut prev,
+        );
+        assert_eq!((t.rx_bytes_per_sec, t.tx_bytes_per_sec), (2_000, 1_000));
+    }
+
+    #[test]
+    fn an_adapter_that_comes_back_is_no_spike() {
+        // Windows takes a disconnected adapter off the list and puts it
+        // back, its running total and all, when it reconnects.
+        let wifi_total = 50_000_000_000;
+        assert_eq!(
+            rates(&[
+                &[("Ethernet", 1_000, 1_000)],
+                &[
+                    ("Ethernet", 2_000, 1_500),
+                    ("Wi-Fi", wifi_total, wifi_total)
+                ],
+            ]),
+            (1_000, 500)
+        );
+        // From then on it counts like any other.
+        assert_eq!(
+            rates(&[
+                &[("Ethernet", 1_000, 1_000)],
+                &[
+                    ("Ethernet", 2_000, 1_500),
+                    ("Wi-Fi", wifi_total, wifi_total)
+                ],
+                &[
+                    ("Ethernet", 2_000, 1_500),
+                    ("Wi-Fi", wifi_total + 4_000, wifi_total + 1_000)
+                ],
+            ]),
+            (4_000, 1_000)
+        );
+    }
+
+    #[test]
+    fn an_adapter_that_goes_leaves_the_others_counted() {
+        assert_eq!(
+            rates(&[
+                &[("Ethernet", 1_000, 1_000), ("Wi-Fi", 90_000, 90_000)],
+                &[("Ethernet", 3_000, 2_000)],
+            ]),
+            (2_000, 1_000)
+        );
+    }
+
+    #[test]
+    fn a_counter_that_starts_again_counts_as_nothing() {
+        assert_eq!(
+            rates(&[
+                &[("Ethernet", 5_000, 5_000), ("Wi-Fi", 1_000, 1_000)],
+                &[("Ethernet", 100, 100), ("Wi-Fi", 2_000, 3_000)],
+            ]),
+            (1_000, 2_000)
+        );
+        // And no time passing is no rate.
+        let start = Instant::now();
+        let mut prev = None;
+        throughput(reading(&[("Ethernet", 0, 0)]), start, &mut prev);
+        let t = throughput(reading(&[("Ethernet", 9_000, 9_000)]), start, &mut prev);
+        assert_eq!((t.rx_bytes_per_sec, t.tx_bytes_per_sec), (0, 0));
+    }
 }
